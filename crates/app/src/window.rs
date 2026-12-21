@@ -1,0 +1,5293 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, Context, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ObjectFit, ParentElement, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowOptions, div, img, prelude::*, px, size, uniform_list,
+};
+use lumen_core::compare::DiffKind;
+use lumen_core::format::{format_duration_ms, format_size, format_timestamp_ms};
+use lumen_core::history::Location;
+use lumen_core::photos::justify_photo_rows;
+use lumen_core::rename::{CaseMode, RenameInput, RenameMode, RenamePreviewItem, RenameSpec, plan_rename_steps, preview_rename};
+use lumen_core::undo::UndoableAction;
+use lumen_core::workspace::{FavoriteItem, FolderViewPref, SavedTab, SavedWorkspace, ThemeMode};
+use lumen_core::{AspectFilter, Entry, FileCategory, SortDir, SortKey, ViewMode};
+use lumen_index::SearchQuery;
+use lumen_platform::clipboard::{copy_text_to_clipboard, read_files_from_clipboard, write_files_to_clipboard};
+use lumen_platform::drives::{DriveKind, eject_drive, list_drives, system_quick_places};
+use lumen_platform::foldersize::{analyze_directory_space, compute_folder_size};
+use lumen_platform::listing::list_dir_batched;
+use lumen_platform::recycle::{
+    delete_bin_item_permanently, delete_permanently, empty_recycle_bin, list_recycle_bin_items,
+    move_to_recycle_bin, restore_bin_item, restore_fast_recycled,
+};
+use lumen_platform::shell::{
+    apply_window_theme_and_backdrop, find_locking_processes, open_terminal_in, open_with_default_app,
+    open_with_dialog, show_native_context_menu, system_prefers_dark_mode,
+};
+use lumen_platform::thumbs::{load_thumbnail, read_media_metadata};
+use lumen_platform::transfer::{
+    ConflictAction, TransferControl, TransferOp, build_transfer_plan, detect_conflicts,
+    execute_transfer,
+};
+use lumen_ui::theme::{
+    FW_MEDIUM, FW_SEMIBOLD, ThemePalette, UI_FONT, scaled_px, set_dark_active, set_scale_pct,
+};
+use lumen_ui::{ButtonTone, TextField, action_button, empty_state, hairline_h, hairline_v, icon_btn, toolbar_chip};
+use raw_window_handle::HasWindowHandle;
+use sha2::{Digest, Sha256};
+
+use crate::commands::CommandId;
+use crate::dialog_views::render_active_dialog;
+use crate::dialogs::{DialogInputs, DialogKind, compute_treemap_rects, recompute_batch_rename};
+use crate::preview::{PreviewContent, PreviewState, load_preview_sync, render_preview_body};
+use crate::settings::AppSettings;
+use crate::state::{
+    ActiveTransferJob, PaneSide, PaneState, SharedServices, TabState,
+    build_archive_entries_for_dir, rgba_to_render_image,
+};
+
+#[derive(Clone)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub target_entries: Vec<Entry>,
+    pub dir_path: Option<PathBuf>,
+    pub is_recycle_bin: bool,
+}
+
+#[derive(Clone)]
+pub struct ToastMsg {
+    pub id: u64,
+    pub text: String,
+    pub is_error: bool,
+}
+
+pub struct LumenWindow {
+    pub focus_handle: FocusHandle,
+    pub services: SharedServices,
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
+    pub closed_tabs: Vec<Location>,
+    pub preview: PreviewState,
+    pub dialog: Option<DialogKind>,
+    pub dialog_inputs: DialogInputs,
+    pub address_editing: bool,
+    pub address_field: gpui::Entity<TextField>,
+    pub filter_field: gpui::Entity<TextField>,
+    pub inline_rename_target: Option<PathBuf>,
+    pub inline_rename_field: gpui::Entity<TextField>,
+    pub context_menu: Option<ContextMenuState>,
+    pub tools_menu_open: bool,
+    pub shelf_open: bool,
+    pub toast: Option<ToastMsg>,
+    pub bounds_save_pending: bool,
+}
+
+impl Focusable for LumenWindow {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl LumenWindow {
+    pub fn new(
+        initial_paths: Vec<PathBuf>,
+        settings: AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut services = SharedServices::new(settings);
+        let focus_handle = cx.focus_handle();
+
+        let address_field = cx.new(|cx| TextField::new(cx, "输入路径、%APPDATA% 或 cmd / pwsh / wt…"));
+        let filter_field = cx.new(|cx| TextField::new(cx, "筛选或拼音 (Ctrl+F)"));
+        let inline_rename_field = cx.new(|cx| TextField::new(cx, ""));
+
+        let palette_query = cx.new(|cx| TextField::new(cx, "搜索命令或快捷键…"));
+        let new_item_name = cx.new(|cx| TextField::new(cx, "输入名称…"));
+        let workspace_name = cx.new(|cx| TextField::new(cx, "输入工作区名称…"));
+        let rename_find = cx.new(|cx| TextField::new(cx, "查找内容…"));
+        let rename_replace = cx.new(|cx| TextField::new(cx, "替换为…"));
+        let rename_pattern = cx.new(|cx| TextField::new(cx, "{name}_{n:03}"));
+        let rename_prefix = cx.new(|cx| TextField::new(cx, "前缀…"));
+        let rename_suffix = cx.new(|cx| TextField::new(cx, "后缀…"));
+
+        let win_entity = cx.entity().clone();
+        address_field.update(cx, |tf, _| {
+            let ent = win_entity.clone();
+            tf.set_on_submit(move |val, window, cx| {
+                let txt = val.to_owned();
+                ent.update(cx, |this, cx| {
+                    this.address_editing = false;
+                    this.submit_address(&txt, window, cx);
+                });
+            });
+            let ent2 = win_entity.clone();
+            tf.set_on_escape(move |window, cx| {
+                ent2.update(cx, |this, cx| {
+                    this.address_editing = false;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                });
+            });
+        });
+
+        filter_field.update(cx, |tf, _| {
+            let ent = win_entity.clone();
+            tf.set_on_change(move |val, _w, cx| {
+                let q = val.to_owned();
+                ent.update(cx, |this, cx| {
+                    this.apply_filter_query(&q, cx);
+                });
+            });
+            let ent2 = win_entity.clone();
+            tf.set_on_submit(move |val, _w, cx| {
+                let q = val.to_owned();
+                ent2.update(cx, |this, cx| {
+                    if matches!(this.active_pane().location, Location::GlobalSearch { .. }) {
+                        this.run_global_search(&q, cx);
+                    }
+                });
+            });
+            let ent3 = win_entity.clone();
+            tf.set_on_escape(move |window, cx| {
+                ent3.update(cx, |this, cx| {
+                    this.filter_field.update(cx, |f, cx| f.set_text("", cx));
+                    this.apply_filter_query("", cx);
+                    this.focus_handle.focus(window, cx);
+                });
+            });
+        });
+
+        inline_rename_field.update(cx, |tf, _| {
+            let ent = win_entity.clone();
+            tf.set_on_submit(move |val, window, cx| {
+                let new_name = val.to_owned();
+                ent.update(cx, |this, cx| {
+                    this.commit_inline_rename(&new_name, window, cx);
+                });
+            });
+            let ent2 = win_entity.clone();
+            tf.set_on_escape(move |window, cx| {
+                ent2.update(cx, |this, cx| {
+                    this.inline_rename_target = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                });
+            });
+        });
+
+        new_item_name.update(cx, |tf, _| {
+            let ent = win_entity.clone();
+            tf.set_on_submit(move |val, _, cx| {
+                let name = val.trim().to_owned();
+                ent.update(cx, |this, cx| {
+                    if let Some(DialogKind::NewItem { is_dir, parent }) = this.dialog.take() {
+                        this.create_new_entry(&parent, &name, is_dir, cx);
+                    }
+                });
+            });
+        });
+
+        workspace_name.update(cx, |tf, _| {
+            let ent = win_entity.clone();
+            tf.set_on_submit(move |val, _, cx| {
+                let name = val.trim().to_owned();
+                ent.update(cx, |this, cx| {
+                    this.dialog = None;
+                    this.save_current_workspace(&name, cx);
+                });
+            });
+        });
+
+        for rf in [&rename_find, &rename_replace, &rename_pattern, &rename_prefix, &rename_suffix] {
+            let ent = win_entity.clone();
+            rf.update(cx, |tf, _| {
+                tf.set_on_change(move |_, _, cx| {
+                    ent.update(cx, |this, cx| {
+                        if let Some(mut d) = this.dialog.take() {
+                            recompute_batch_rename(&mut d, &this.dialog_inputs, cx);
+                            this.dialog = Some(d);
+                            cx.notify();
+                        }
+                    });
+                });
+            });
+        }
+
+        let mut tabs = Vec::new();
+        if !initial_paths.is_empty() {
+            for p in initial_paths {
+                let id = services.alloc_id();
+                let loc = Location::Path(p);
+                tabs.push(TabState {
+                    id,
+                    pinned: false,
+                    custom_title: None,
+                    left: PaneState::new(loc, &services.settings),
+                    right: None,
+                    active_side: PaneSide::Left,
+                    compare_active: false,
+                });
+            }
+        } else if services.settings.restore_last_session && !services.settings.last_tabs.is_empty() {
+            for st in services.settings.last_tabs.clone() {
+                let id = services.alloc_id();
+                let left_loc = parse_saved_location(&st.left_path);
+                let right = st
+                    .right_path
+                    .map(|rp| PaneState::new(parse_saved_location(&rp), &services.settings));
+                tabs.push(TabState {
+                    id,
+                    pinned: st.pinned,
+                    custom_title: st.custom_title,
+                    left: PaneState::new(left_loc, &services.settings),
+                    right,
+                    active_side: PaneSide::Left,
+                    compare_active: false,
+                });
+            }
+        }
+
+        if tabs.is_empty() {
+            let id = services.alloc_id();
+            tabs.push(TabState {
+                id,
+                pinned: false,
+                custom_title: None,
+                left: PaneState::new(Location::Home, &services.settings),
+                right: None,
+                active_side: PaneSide::Left,
+                compare_active: false,
+            });
+        }
+
+        let mut win = Self {
+            focus_handle,
+            services,
+            tabs,
+            active_tab: 0,
+            closed_tabs: Vec::new(),
+            preview: PreviewState::default(),
+            dialog: None,
+            dialog_inputs: DialogInputs {
+                palette_query,
+                new_item_name,
+                workspace_name,
+                rename_find,
+                rename_replace,
+                rename_pattern,
+                rename_prefix,
+                rename_suffix,
+            },
+            address_editing: false,
+            address_field,
+            filter_field,
+            inline_rename_target: None,
+            inline_rename_field,
+            context_menu: None,
+            tools_menu_open: false,
+            shelf_open: false,
+            toast: None,
+            bounds_save_pending: false,
+        };
+
+        win.apply_theme_and_scale(window);
+        let tab_count = win.tabs.len();
+        for idx in 0..tab_count {
+            win.reload_pane(idx, PaneSide::Left, cx);
+            if win.tabs[idx].right.is_some() {
+                win.reload_pane(idx, PaneSide::Right, cx);
+            }
+        }
+        win.focus_handle.focus(window, cx);
+        win
+    }
+
+    pub fn apply_theme_and_scale(&self, window: &mut Window) {
+        let dark = match self.services.settings.theme {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => system_prefers_dark_mode(),
+        };
+        set_dark_active(dark);
+        set_scale_pct(self.services.settings.scale_pct);
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
+                apply_window_theme_and_backdrop(h.hwnd.get(), dark, self.services.settings.use_mica);
+            }
+        }
+    }
+
+    pub fn save_session(&mut self) {
+        self.services.settings.last_tabs = self
+            .tabs
+            .iter()
+            .map(|t| SavedTab {
+                left_path: t.left.location.address_text(),
+                right_path: t.right.as_ref().map(|r| r.location.address_text()),
+                pinned: t.pinned,
+                custom_title: t.custom_title.clone(),
+            })
+            .collect();
+        let _ = self.services.settings.save();
+    }
+
+    pub fn active_tab_ref(&self) -> &TabState {
+        &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut TabState {
+        let idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &mut self.tabs[idx]
+    }
+
+    pub fn active_pane(&self) -> &PaneState {
+        self.active_tab_ref().active_pane()
+    }
+
+    pub fn active_pane_mut(&mut self) -> &mut PaneState {
+        self.active_tab_mut().active_pane_mut()
+    }
+
+    pub fn push_toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.push_toast_kind(text, false, cx);
+    }
+
+    pub fn push_error(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.push_toast_kind(text, true, cx);
+    }
+
+    fn push_toast_kind(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        let id = self.services.alloc_id();
+        self.toast = Some(ToastMsg {
+            id,
+            text: text.into(),
+            is_error,
+        });
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.toast.as_ref().is_some_and(|t| t.id == id) {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn navigate_active(&mut self, loc: Location, push_history: bool, cx: &mut Context<Self>) {
+        let tab_idx = self.active_tab;
+        let side = self.active_tab_ref().active_side;
+        self.navigate_pane(tab_idx, side, loc, push_history, cx);
+    }
+
+    pub fn navigate_pane(
+        &mut self,
+        tab_idx: usize,
+        side: PaneSide,
+        loc: Location,
+        push_history: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let pref = loc
+            .as_path()
+            .and_then(|p| self.services.settings.folder_prefs.get(&p.to_string_lossy().to_lowercase()))
+            .cloned();
+
+        let tab = &mut self.tabs[tab_idx];
+        let pane = match side {
+            PaneSide::Right => tab.right.as_mut().unwrap_or(&mut tab.left),
+            PaneSide::Left => &mut tab.left,
+        };
+        pane.location = loc.clone();
+        if push_history {
+            pane.history.push(loc);
+        }
+        pane.filter.query.clear();
+        pane.filter.category = None;
+        pane.filter.aspect = AspectFilter::All;
+        if let Some(pf) = pref {
+            pane.view_mode = pf.view_mode;
+            pane.sort = pf.sort;
+            pane.grid_size = pf.grid_size;
+        }
+        self.filter_field.update(cx, |f, cx| f.set_text("", cx));
+        self.reload_pane(tab_idx, side, cx);
+        self.save_session();
+    }
+
+    pub fn reload_pane(&mut self, tab_idx: usize, side: PaneSide, cx: &mut Context<Self>) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let tab_id = self.tabs[tab_idx].id;
+        let pane = match side {
+            PaneSide::Right => match self.tabs[tab_idx].right.as_mut() {
+                Some(r) => r,
+                None => return,
+            },
+            PaneSide::Left => &mut self.tabs[tab_idx].left,
+        };
+
+        pane.cancel_flag.store(true, Ordering::Relaxed);
+        pane.generation += 1;
+        let req_gen = pane.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        pane.cancel_flag = cancel.clone();
+        pane.error = None;
+
+        let loc = pane.location.clone();
+        if !matches!(loc, Location::Path(_)) {
+            pane.watcher = None;
+        }
+        match loc {
+            Location::Home => {
+                pane.raw_entries.clear();
+                pane.visible_entries.clear();
+                pane.loading = false;
+                self.services.drives = list_drives();
+                cx.notify();
+            }
+            Location::Path(dir) => {
+                pane.raw_entries.clear();
+                pane.visible_entries.clear();
+                pane.loading = true;
+                let dir_watch = dir.clone();
+                let dir_sizes_snap = self.services.dir_sizes.clone();
+                let (tx, rx) = flume::unbounded::<Result<Vec<Entry>, String>>();
+
+                cx.background_executor()
+                    .spawn(async move {
+                        let cancel_ref = cancel.clone();
+                        let res = list_dir_batched(
+                            &dir,
+                            2048,
+                            &|| cancel_ref.load(Ordering::Relaxed),
+                            &mut |mut chunk| {
+                                for e in &mut chunk {
+                                    if e.is_dir() {
+                                        if let Some(&sz) = dir_sizes_snap.get(&e.path) {
+                                            e.computed_dir_size = Some(sz);
+                                        }
+                                    }
+                                }
+                                let _ = tx.send(Ok(chunk));
+                            },
+                        );
+                        if let Err(err) = res {
+                            if !matches!(err, lumen_platform::listing::ListError::Cancelled) {
+                                let _ = tx.send(Err(err.to_string()));
+                            }
+                        }
+                    })
+                    .detach();
+
+                cx.spawn(async move |weak, cx| {
+                    while let Ok(msg) = rx.recv_async().await {
+                        let keep_going = weak
+                            .update(cx, |this, cx| {
+                                let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                                    return false;
+                                };
+                                let p = match side {
+                                    PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                                        Some(r) => r,
+                                        None => return false,
+                                    },
+                                    PaneSide::Left => &mut this.tabs[t_idx].left,
+                                };
+                                if p.generation != req_gen {
+                                    return false;
+                                }
+                                match msg {
+                                    Ok(chunk) => {
+                                        p.raw_entries.extend(chunk);
+                                        p.recompute_visible();
+                                    }
+                                    Err(err) => {
+                                        p.error = Some(err);
+                                    }
+                                }
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            return;
+                        }
+                    }
+
+                    let _ = weak.update(cx, |this, cx| {
+                        let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                            return;
+                        };
+                        let p = match side {
+                            PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                                Some(r) => r,
+                                None => return,
+                            },
+                            PaneSide::Left => &mut this.tabs[t_idx].left,
+                        };
+                        if p.generation == req_gen {
+                            p.loading = false;
+                            this.tabs[t_idx].update_compare();
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                self.ensure_dir_watcher(tab_idx, side, &dir_watch, cx);
+            }
+            Location::RecycleBin => {
+                pane.raw_entries.clear();
+                pane.visible_entries.clear();
+                pane.loading = true;
+                cx.spawn(async move |weak, cx| {
+                    let items = cx
+                        .background_executor()
+                        .spawn(async move { list_recycle_bin_items() })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                            return;
+                        };
+                        let p = match side {
+                            PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                                Some(r) => r,
+                                None => return,
+                            },
+                            PaneSide::Left => &mut this.tabs[t_idx].left,
+                        };
+                        if p.generation != req_gen {
+                            return;
+                        }
+                        p.raw_entries = items
+                            .into_iter()
+                            .map(|it| {
+                                let ext: Arc<str> = Arc::from(lumen_core::entry::split_extension(&it.name, it.is_dir));
+                                let cat = lumen_core::entry::categorize_extension(&ext, it.is_dir);
+                                Entry {
+                                    name: Arc::from(it.name),
+                                    display_name: Some(Arc::from(it.original_path)),
+                                    ext,
+                                    path: PathBuf::from(it.parsing_name),
+                                    kind: if it.is_dir {
+                                        lumen_core::EntryKind::Dir
+                                    } else {
+                                        lumen_core::EntryKind::File
+                                    },
+                                    category: cat,
+                                    size: it.size,
+                                    modified_ms: it.deleted_ms,
+                                    created_ms: it.deleted_ms,
+                                    attrs: 0,
+                                    media: None,
+                                    computed_dir_size: it.is_dir.then_some(it.size),
+                                }
+                            })
+                            .collect();
+                        p.loading = false;
+                        p.recompute_visible();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Location::Archive {
+                archive_path,
+                inner_dir,
+            } => {
+                pane.loading = true;
+                cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { lumen_formats::archive::list_archive_entries(&archive_path) })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                            return;
+                        };
+                        let p = match side {
+                            PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                                Some(r) => r,
+                                None => return,
+                            },
+                            PaneSide::Left => &mut this.tabs[t_idx].left,
+                        };
+                        if p.generation != req_gen {
+                            return;
+                        }
+                        p.loading = false;
+                        match res {
+                            Ok(all) => {
+                                let ap = match &p.location {
+                                    Location::Archive { archive_path, .. } => archive_path.clone(),
+                                    _ => return,
+                                };
+                                p.raw_entries = build_archive_entries_for_dir(&ap, &all, &inner_dir);
+                                p.archive_all = all;
+                                p.recompute_visible();
+                            }
+                            Err(e) => {
+                                p.error = Some(e.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Location::GlobalSearch { query, scope } => {
+                pane.loading = true;
+                let index = self.services.index.clone();
+                let include_hidden = self.services.settings.show_hidden;
+                cx.spawn(async move |weak, cx| {
+                    let hits = cx
+                        .background_executor()
+                        .spawn(async move {
+                            index.search(&SearchQuery {
+                                text: query,
+                                scope,
+                                category: None,
+                                include_hidden,
+                                limit: 300,
+                            })
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                            return;
+                        };
+                        let p = match side {
+                            PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                                Some(r) => r,
+                                None => return,
+                            },
+                            PaneSide::Left => &mut this.tabs[t_idx].left,
+                        };
+                        if p.generation != req_gen {
+                            return;
+                        }
+                        p.loading = false;
+                        p.raw_entries = hits.into_iter().map(|h| h.entry).collect();
+                        p.visible_entries = p.raw_entries.clone();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn ensure_dir_watcher(
+        &mut self,
+        tab_idx: usize,
+        side: PaneSide,
+        dir: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        use notify::{RecursiveMode, Watcher};
+
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let tab_id = self.tabs[tab_idx].id;
+        let pane = match side {
+            PaneSide::Right => match self.tabs[tab_idx].right.as_mut() {
+                Some(r) => r,
+                None => return,
+            },
+            PaneSide::Left => &mut self.tabs[tab_idx].left,
+        };
+        if pane.watcher.as_ref().is_some_and(|(watched, _)| watched == dir) {
+            return;
+        }
+        pane.watcher = None;
+
+        let (tx, rx) = flume::bounded::<()>(4);
+        let Ok(mut watcher) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res {
+                if !matches!(ev.kind, notify::EventKind::Access(_)) {
+                    let _ = tx.try_send(());
+                }
+            }
+        }) else {
+            return;
+        };
+        if watcher.watch(dir, RecursiveMode::NonRecursive).is_err() {
+            return;
+        }
+        pane.watcher = Some((dir.to_path_buf(), watcher));
+        let watched_dir = dir.to_path_buf();
+
+        cx.spawn(async move |weak, cx| {
+            while rx.recv_async().await.is_ok() {
+                cx.background_executor().timer(Duration::from_millis(240)).await;
+                while rx.try_recv().is_ok() {}
+                let ok = weak
+                    .update(cx, |this, cx| {
+                        let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                            return false;
+                        };
+                        let still_same = match side {
+                            PaneSide::Right => this.tabs[t_idx]
+                                .right
+                                .as_ref()
+                                .is_some_and(|r| r.location.as_path() == Some(&watched_dir)),
+                            PaneSide::Left => {
+                                this.tabs[t_idx].left.location.as_path() == Some(&watched_dir)
+                            }
+                        };
+                        if !still_same {
+                            return false;
+                        }
+                        this.live_refresh_pane(t_idx, side, watched_dir.clone(), cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn live_refresh_pane(
+        &mut self,
+        tab_idx: usize,
+        side: PaneSide,
+        dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let tab_id = self.tabs[tab_idx].id;
+        let pane = match side {
+            PaneSide::Right => match self.tabs[tab_idx].right.as_mut() {
+                Some(r) => r,
+                None => return,
+            },
+            PaneSide::Left => &mut self.tabs[tab_idx].left,
+        };
+        if pane.loading {
+            return;
+        }
+        let req_gen = pane.generation;
+        let dir_sizes_snap = self.services.dir_sizes.clone();
+        let cancel = pane.cancel_flag.clone();
+
+        cx.spawn(async move |weak, cx| {
+            let dir_bg = dir.clone();
+            let collected = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut all = Vec::new();
+                    let _ = list_dir_batched(
+                        &dir_bg,
+                        4096,
+                        &|| cancel.load(Ordering::Relaxed),
+                        &mut |mut chunk| {
+                            for e in &mut chunk {
+                                if e.is_dir() {
+                                    if let Some(&sz) = dir_sizes_snap.get(&e.path) {
+                                        e.computed_dir_size = Some(sz);
+                                    }
+                                }
+                            }
+                            all.extend(chunk);
+                        },
+                    );
+                    all
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                let p = match side {
+                    PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                        Some(r) => r,
+                        None => return,
+                    },
+                    PaneSide::Left => &mut this.tabs[t_idx].left,
+                };
+                if p.generation == req_gen && p.location.as_path() == Some(&dir) {
+                    p.raw_entries = collected;
+                    p.recompute_visible();
+                    this.tabs[t_idx].update_compare();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_filter_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if matches!(self.active_pane().location, Location::GlobalSearch { .. }) {
+            let scope = match &self.active_pane().location {
+                Location::GlobalSearch { scope, .. } => scope.clone(),
+                _ => None,
+            };
+            self.active_pane_mut().location = Location::GlobalSearch {
+                query: query.to_owned(),
+                scope,
+            };
+            let idx = self.active_tab;
+            let side = self.active_tab_ref().active_side;
+            self.reload_pane(idx, side, cx);
+            return;
+        }
+        let pane = self.active_pane_mut();
+        pane.filter.query = query.to_owned();
+        pane.recompute_visible();
+        cx.notify();
+    }
+
+    pub fn run_global_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.navigate_active(
+            Location::GlobalSearch {
+                query: query.to_owned(),
+                scope: None,
+            },
+            true,
+            cx,
+        );
+    }
+
+    pub fn submit_address(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "cmd" | "pwsh" | "powershell" | "wt") {
+            let dir = self
+                .active_pane()
+                .location
+                .as_path()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(r"C:\"));
+            match open_terminal_in(&dir, &lower) {
+                Ok(()) => self.push_toast(format!("已在当前目录打开终端 ({lower})"), cx),
+                Err(e) => self.push_error(format!("打开终端失败：{e}"), cx),
+            }
+            self.focus_handle.focus(window, cx);
+            return;
+        }
+        if lower == "lumen://home" || lower == "home" {
+            self.navigate_active(Location::Home, true, cx);
+            return;
+        }
+        if lower == "lumen://recycle-bin" || lower == "recycle" {
+            self.navigate_active(Location::RecycleBin, true, cx);
+            return;
+        }
+
+        let expanded = expand_env_vars(trimmed);
+        let p = PathBuf::from(&expanded);
+        if p.is_dir() {
+            self.navigate_active(Location::Path(p), true, cx);
+            self.focus_handle.focus(window, cx);
+        } else if p.is_file() {
+            self.open_entry_path(&p, cx);
+        } else {
+            self.push_error(format!("路径不存在：{expanded}"), cx);
+        }
+    }
+
+    pub fn open_entry(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        if matches!(self.active_pane().location, Location::RecycleBin) {
+            return;
+        }
+        if let Location::Archive { archive_path, .. } = &self.active_pane().location {
+            if entry.is_dir() {
+                let ap = archive_path.clone();
+                let rel = entry
+                    .path
+                    .strip_prefix(&ap)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                self.navigate_active(
+                    Location::Archive {
+                        archive_path: ap,
+                        inner_dir: rel,
+                    },
+                    true,
+                    cx,
+                );
+            }
+            return;
+        }
+
+        if entry.is_dir() {
+            self.navigate_active(Location::Path(entry.path.clone()), true, cx);
+            return;
+        }
+
+        let ext = entry.ext.to_ascii_lowercase();
+        let nl = entry.name.to_ascii_lowercase();
+        if matches!(ext.as_str(), "zip" | "7z" | "tar")
+            || nl.ends_with(".tar.gz")
+            || nl.ends_with(".tgz")
+        {
+            self.navigate_active(
+                Location::Archive {
+                    archive_path: entry.path.clone(),
+                    inner_dir: String::new(),
+                },
+                true,
+                cx,
+            );
+            return;
+        }
+
+        self.open_external_path(&entry.path, cx);
+    }
+
+    pub fn open_entry_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if path.is_dir() {
+            self.navigate_active(Location::Path(path.to_path_buf()), true, cx);
+        } else {
+            self.open_external_path(path, cx);
+        }
+    }
+
+    pub fn open_external_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(e) = open_with_default_app(path) {
+            self.push_error(format!("无法打开文件：{e}"), cx);
+        }
+    }
+
+    pub fn update_preview_for_selection(&mut self, cx: &mut Context<Self>) {
+        let should_load =
+            self.services.settings.preview_open || matches!(self.dialog, Some(DialogKind::QuickLook));
+        if !should_load {
+            return;
+        }
+        let target = self.active_pane().focused_entry().cloned();
+        self.trigger_preview_load(target, 0, cx);
+    }
+
+    pub fn trigger_preview_load(&mut self, target: Option<Entry>, pdf_page: u32, cx: &mut Context<Self>) {
+        self.preview.cancel.store(true, Ordering::Relaxed);
+        self.preview.generation += 1;
+        let req_gen = self.preview.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview.cancel = cancel.clone();
+        self.preview.target = target.clone();
+        self.preview.pdf_page = pdf_page;
+
+        let Some(entry) = target else {
+            self.preview.content = PreviewContent::Empty;
+            cx.notify();
+            return;
+        };
+
+        self.preview.content = PreviewContent::Loading(entry.shown_name().to_owned());
+        let dark = ThemePalette::current().dark;
+        let max_px = if matches!(self.dialog, Some(DialogKind::QuickLook)) {
+            1280
+        } else {
+            520
+        };
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let content = cx
+                .background_executor()
+                .spawn(async move { load_preview_sync(&entry, pdf_page, dark, max_px, &cancel) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.preview.generation == req_gen {
+                    this.preview.content = content;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn step_quick_look(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.active_pane().visible_entries.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.active_pane().cursor_idx.unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
+        self.active_pane_mut().select_single(next);
+        let entry = self.active_pane().visible_entries.get(next).cloned();
+        self.trigger_preview_load(entry, 0, cx);
+    }
+
+    pub fn step_pdf_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let next = (self.preview.pdf_page as isize + delta).max(0) as u32;
+        let target = self.preview.target.clone();
+        self.trigger_preview_load(target, next, cx);
+    }
+
+    pub fn request_thumbnail_if_needed(&mut self, entry: &Entry, target_px: u32, cx: &mut Context<Self>) {
+        if entry.is_dir() || entry.is_cloud_placeholder() {
+            return;
+        }
+        if !matches!(
+            entry.category,
+            FileCategory::Image | FileCategory::Video | FileCategory::Document
+        ) {
+            return;
+        }
+        if self.services.thumbs.get(&entry.path).is_some()
+            || self.services.thumbs.pending.contains(&entry.path)
+        {
+            return;
+        }
+        if self.services.thumbs.pending.len() >= 24 {
+            return;
+        }
+        self.services.thumbs.pending.insert(entry.path.clone());
+        let p = entry.path.clone();
+        let p_bg = p.clone();
+        cx.spawn(async move |weak, cx| {
+            let (rgba, meta) = cx
+                .background_executor()
+                .spawn(async move {
+                    let meta = read_media_metadata(&p_bg);
+                    let thumb = load_thumbnail(&p_bg, target_px);
+                    (thumb, meta)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let ri = rgba.as_ref().and_then(rgba_to_render_image);
+                if let Some(evicted) = this.services.thumbs.insert(p.clone(), ri) {
+                    cx.drop_image(evicted, None);
+                }
+                if let Some(m) = meta {
+                    for tab in &mut this.tabs {
+                        for e in &mut tab.left.raw_entries {
+                            if e.path == p {
+                                e.media = Some(m);
+                            }
+                        }
+                        for e in &mut tab.left.visible_entries {
+                            if e.path == p {
+                                e.media = Some(m);
+                            }
+                        }
+                        if let Some(ref mut r) = tab.right {
+                            for e in &mut r.raw_entries {
+                                if e.path == p {
+                                    e.media = Some(m);
+                                }
+                            }
+                            for e in &mut r.visible_entries {
+                                if e.path == p {
+                                    e.media = Some(m);
+                                }
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn request_media_probe_if_needed(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        if entry.is_dir() || entry.media.is_some() || entry.is_cloud_placeholder() {
+            return;
+        }
+        if !matches!(entry.category, FileCategory::Image | FileCategory::Video | FileCategory::Audio) {
+            return;
+        }
+        if self.services.media_pending.contains(&entry.path) || self.services.media_pending.len() >= 24 {
+            return;
+        }
+        self.services.media_pending.insert(entry.path.clone());
+        let p = entry.path.clone();
+        let p_bg = p.clone();
+        cx.spawn(async move |weak, cx| {
+            let meta = cx
+                .background_executor()
+                .spawn(async move { read_media_metadata(&p_bg) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.services.media_pending.remove(&p);
+                if let Some(m) = meta {
+                    for tab in &mut this.tabs {
+                        for e in &mut tab.left.raw_entries {
+                            if e.path == p {
+                                e.media = Some(m);
+                            }
+                        }
+                        for e in &mut tab.left.visible_entries {
+                            if e.path == p {
+                                e.media = Some(m);
+                            }
+                        }
+                        if let Some(ref mut r) = tab.right {
+                            for e in &mut r.raw_entries {
+                                if e.path == p {
+                                    e.media = Some(m);
+                                }
+                            }
+                            for e in &mut r.visible_entries {
+                                if e.path == p {
+                                    e.media = Some(m);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn compute_selected_dir_sizes(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<PathBuf> = self
+            .active_pane()
+            .selected_entries()
+            .into_iter()
+            .filter(|e| e.is_dir())
+            .map(|e| e.path)
+            .collect();
+        let targets = if targets.is_empty() {
+            self.active_pane()
+                .visible_entries
+                .iter()
+                .filter(|e| e.is_dir())
+                .take(40)
+                .map(|e| e.path.clone())
+                .collect()
+        } else {
+            targets
+        };
+        for dir in targets {
+            if self.services.dir_size_pending.contains(&dir) {
+                continue;
+            }
+            self.services.dir_size_pending.insert(dir.clone());
+            let dir_bg = dir.clone();
+            cx.spawn(async move |weak, cx| {
+                let sum = cx
+                    .background_executor()
+                    .spawn(async move { compute_folder_size(&dir_bg, &AtomicBool::new(false)) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.services.dir_size_pending.remove(&dir);
+                    if let Some(s) = sum {
+                        this.services.dir_sizes.insert(dir.clone(), s.bytes);
+                        for tab in &mut this.tabs {
+                            for e in &mut tab.left.raw_entries {
+                                if e.path == dir {
+                                    e.computed_dir_size = Some(s.bytes);
+                                }
+                            }
+                            for e in &mut tab.left.visible_entries {
+                                if e.path == dir {
+                                    e.computed_dir_size = Some(s.bytes);
+                                }
+                            }
+                            if let Some(ref mut r) = tab.right {
+                                for e in &mut r.raw_entries {
+                                    if e.path == dir {
+                                        e.computed_dir_size = Some(s.bytes);
+                                    }
+                                }
+                                for e in &mut r.visible_entries {
+                                    if e.path == dir {
+                                        e.computed_dir_size = Some(s.bytes);
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn save_folder_view_pref(&mut self) {
+        let pane = self.active_pane();
+        if let Some(p) = pane.location.as_path() {
+            self.services.settings.folder_prefs.insert(
+                p.to_string_lossy().to_lowercase(),
+                FolderViewPref {
+                    view_mode: pane.view_mode,
+                    sort: pane.sort,
+                    grid_size: pane.grid_size,
+                },
+            );
+            let _ = self.services.settings.save();
+        }
+    }
+
+    pub fn set_pane_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.active_pane_mut().view_mode = mode;
+        self.save_folder_view_pref();
+        cx.notify();
+    }
+
+    pub fn toggle_sort_column(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        let pane = self.active_pane_mut();
+        if pane.sort.key == key {
+            pane.sort.dir = pane.sort.dir.toggle();
+        } else {
+            pane.sort.key = key;
+            pane.sort.dir = match key {
+                SortKey::Modified | SortKey::Created | SortKey::Size | SortKey::Resolution | SortKey::Duration => {
+                    SortDir::Desc
+                }
+                _ => SortDir::Asc,
+            };
+        }
+        pane.recompute_visible();
+        self.save_folder_view_pref();
+        cx.notify();
+    }
+
+    pub fn create_new_entry(&mut self, parent: &Path, name: &str, is_dir: bool, cx: &mut Context<Self>) {
+        if let Some(issue) = lumen_core::rename::validate_windows_filename(name) {
+            self.push_error(issue.message_zh(), cx);
+            return;
+        }
+        let target = parent.join(name);
+        if target.exists() {
+            self.push_error("目标名称已存在", cx);
+            return;
+        }
+        let res = if is_dir {
+            std::fs::create_dir(&target)
+        } else {
+            std::fs::File::create(&target).map(|_| ())
+        };
+        match res {
+            Ok(()) => {
+                if is_dir {
+                    self.services
+                        .undo
+                        .push(UndoableAction::NewFolder { path: target.clone() });
+                }
+                let idx = self.active_tab;
+                let side = self.active_tab_ref().active_side;
+                self.reload_pane(idx, side, cx);
+                self.services.index.refresh_directory(parent);
+                self.push_toast(format!("已创建：{name}"), cx);
+            }
+            Err(e) => self.push_error(format!("创建失败：{e}"), cx),
+        }
+    }
+
+    pub fn commit_inline_rename(&mut self, new_name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(old_path) = self.inline_rename_target.take() else {
+            return;
+        };
+        let trimmed = new_name.trim();
+        let old_name = old_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if trimmed.is_empty() || trimmed == old_name {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(issue) = lumen_core::rename::validate_windows_filename(trimmed) {
+            self.push_error(issue.message_zh(), cx);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(parent) = old_path.parent() else {
+            return;
+        };
+        let new_path = parent.join(trimmed);
+        if new_path.exists() && !old_name.eq_ignore_ascii_case(trimmed) {
+            self.push_error("该名称与现有项目冲突", cx);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        match std::fs::rename(&old_path, &new_path) {
+            Ok(()) => {
+                self.services.undo.push(UndoableAction::Rename {
+                    parent: parent.to_path_buf(),
+                    old_name,
+                    new_name: trimmed.to_owned(),
+                });
+                let idx = self.active_tab;
+                let side = self.active_tab_ref().active_side;
+                self.reload_pane(idx, side, cx);
+                self.services.index.refresh_directory(parent);
+                self.push_toast(format!("已重命名为 {trimmed}"), cx);
+            }
+            Err(e) => self.push_error(format!("重命名失败：{e}"), cx),
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn execute_batch_rename(
+        &mut self,
+        parent: &Path,
+        preview: &[RenamePreviewItem],
+        cx: &mut Context<Self>,
+    ) {
+        let steps = match plan_rename_steps(preview) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(DialogKind::BatchRename { error_msg, .. }) = &mut this_dialog_mut(&mut self.dialog) {
+                    *error_msg = Some(e);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        if steps.is_empty() {
+            self.dialog = None;
+            cx.notify();
+            return;
+        }
+
+        let mut completed_rev: Vec<(String, String)> = Vec::new();
+        for step in &steps {
+            let from = parent.join(&step.from);
+            let to = parent.join(&step.to);
+            if let Err(e) = std::fs::rename(&from, &to) {
+                // Roll back already executed steps in reverse order on failure!
+                for (rf, rt) in completed_rev.into_iter().rev() {
+                    let _ = std::fs::rename(parent.join(rt), parent.join(rf));
+                }
+                if let Some(DialogKind::BatchRename { error_msg, .. }) = &mut self.dialog {
+                    *error_msg = Some(format!("重命名失败并已回滚：{e}"));
+                }
+                cx.notify();
+                return;
+            }
+            completed_rev.push((step.from.clone(), step.to.clone()));
+        }
+
+        let undo_pairs: Vec<(String, String)> = preview
+            .iter()
+            .filter(|p| p.changed)
+            .map(|p| (p.old_name.clone(), p.new_name.clone()))
+            .collect();
+        let changed_n = undo_pairs.len();
+        self.services.undo.push(UndoableAction::BatchRename {
+            parent: parent.to_path_buf(),
+            pairs: undo_pairs,
+        });
+
+        self.dialog = None;
+        let idx = self.active_tab;
+        let side = self.active_tab_ref().active_side;
+        self.reload_pane(idx, side, cx);
+        self.services.index.refresh_directory(parent);
+        self.push_toast(format!("已完成批量重命名 ({changed_n} 项)"), cx);
+    }
+
+    pub fn recycle_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        let tab_idx = self.active_tab;
+        let side = self.active_tab_ref().active_side;
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { move_to_recycle_bin(&paths) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(pairs) => {
+                    if !pairs.is_empty() {
+                        this.services
+                            .undo
+                            .push(UndoableAction::FastRecycle { items: pairs });
+                    }
+                    this.reload_pane(tab_idx, side, cx);
+                    this.push_toast(format!("已移至回收站 ({count} 项)"), cx);
+                }
+                Err(e) => this.push_error(format!("移至回收站失败：{e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn perform_permanent_delete(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        let tab_idx = self.active_tab;
+        let side = self.active_tab_ref().active_side;
+        let in_bin = matches!(self.active_pane().location, Location::RecycleBin);
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if in_bin {
+                        for p in &paths {
+                            delete_bin_item_permanently(&p.to_string_lossy())?;
+                        }
+                        Ok(())
+                    } else {
+                        delete_permanently(&paths)
+                    }
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    this.reload_pane(tab_idx, side, cx);
+                    this.push_toast(format!("已永久删除 {count} 项"), cx);
+                }
+                Err(e) => this.push_error(format!("删除失败：{e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn perform_empty_recycle_bin(&mut self, cx: &mut Context<Self>) {
+        let tab_idx = self.active_tab;
+        let side = self.active_tab_ref().active_side;
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { empty_recycle_bin() })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    this.reload_pane(tab_idx, side, cx);
+                    this.push_toast("已清空回收站", cx);
+                }
+                Err(e) => this.push_error(format!("清空失败：{e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn begin_transfer(&mut self, op: TransferOp, sources: Vec<PathBuf>, dest_dir: PathBuf, cx: &mut Context<Self>) {
+        if sources.is_empty() {
+            return;
+        }
+        // Check conflicts first
+        let conflicts = detect_conflicts(&sources, &dest_dir);
+        if !conflicts.is_empty() {
+            self.dialog = Some(DialogKind::Conflict {
+                op,
+                sources,
+                dest_dir,
+                conflicts,
+            });
+            cx.notify();
+            return;
+        }
+        self.start_transfer_with_resolution(op, sources, dest_dir, ConflictAction::KeepBoth, cx);
+    }
+
+    pub fn start_transfer_with_resolution(
+        &mut self,
+        op: TransferOp,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        default_conflict: ConflictAction,
+        cx: &mut Context<Self>,
+    ) {
+        let verify = self.services.settings.verify_after_copy;
+        let plan = match build_transfer_plan(&sources, &dest_dir, op, &[], default_conflict) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_error(e.to_string(), cx);
+                return;
+            }
+        };
+        let (dirs_to_create, files, total_bytes) = plan;
+        if files.is_empty() && dirs_to_create.is_empty() {
+            self.push_toast("没有需要传输的文件", cx);
+            return;
+        }
+
+        // Record same-volume instant moves for safe Undo
+        if op == TransferOp::Move && files.iter().all(|f| f.is_rename_move && !f.replace_existing) {
+            let pairs: Vec<(PathBuf, PathBuf)> =
+                files.iter().map(|f| (f.src.clone(), f.dst.clone())).collect();
+            self.services.undo.push(UndoableAction::MoveSameVolume { pairs });
+        }
+
+        let job_id = self.services.alloc_id();
+        let ctrl = TransferControl::new();
+        let title = format!(
+            "{} {} 项到 {}",
+            if op == TransferOp::Copy { "复制" } else { "移动" },
+            sources.len(),
+            dest_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dest_dir.to_string_lossy().into_owned())
+        );
+
+        self.services.jobs.push(ActiveTransferJob {
+            id: job_id,
+            title: title.clone(),
+            op,
+            total_files: files.len(),
+            total_bytes,
+            started_at: Instant::now(),
+            ctrl: ctrl.clone(),
+            finished: false,
+        });
+        cx.notify();
+
+        let dest_clone = dest_dir.clone();
+        let ctrl_bg = ctrl.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    execute_transfer(op, &dest_clone, &dirs_to_create, &files, verify, &ctrl_bg)
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(j) = this.services.jobs.iter_mut().find(|j| j.id == job_id) {
+                    j.finished = true;
+                }
+                let tab_idx = this.active_tab;
+                this.reload_pane(tab_idx, PaneSide::Left, cx);
+                if this.tabs[tab_idx].right.is_some() {
+                    this.reload_pane(tab_idx, PaneSide::Right, cx);
+                }
+                this.services.index.refresh_directory(&dest_dir);
+
+                let errs = ctrl.errors.lock().clone();
+                if let Err(e) = res {
+                    this.push_error(format!("传输异常：{e}"), cx);
+                } else if !errs.is_empty() {
+                    this.push_error(format!("部分项目传输失败：{}", errs[0]), cx);
+                } else if ctrl.cancelled.load(Ordering::Relaxed) {
+                    this.push_toast("传输已取消", cx);
+                } else {
+                    this.push_toast(format!("{title} — 已完成"), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        // Live progress tick while job runs
+        cx.spawn(async move |weak, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            let keep = weak
+                .update(cx, |this, cx| {
+                    let active = this
+                        .services
+                        .jobs
+                        .iter()
+                        .any(|j| j.id == job_id && !j.finished);
+                    if active {
+                        cx.notify();
+                    }
+                    active
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn perform_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.services.undo.pop_undo() else {
+            self.push_toast("没有可安全撤销的操作", cx);
+            return;
+        };
+        let label = action.summary_zh();
+        let res: anyhow::Result<()> = (|| -> anyhow::Result<()> {
+            match action.clone() {
+                UndoableAction::Rename {
+                    parent,
+                    old_name,
+                    new_name,
+                } => std::fs::rename(parent.join(new_name), parent.join(old_name))?,
+                UndoableAction::BatchRename { parent, pairs } => {
+                    let rev: Vec<RenamePreviewItem> = pairs
+                        .iter()
+                        .map(|(old_n, new_n)| RenamePreviewItem {
+                            old_name: new_n.clone(),
+                            new_name: old_n.clone(),
+                            changed: true,
+                            issue: None,
+                        })
+                        .collect();
+                    let steps = plan_rename_steps(&rev).map_err(|e| anyhow::anyhow!(e))?;
+                    for st in steps {
+                        std::fs::rename(parent.join(st.from), parent.join(st.to))?;
+                    }
+                }
+                UndoableAction::NewFolder { path } => std::fs::remove_dir(path)?,
+                UndoableAction::MoveSameVolume { pairs } => {
+                    for (orig, moved) in pairs.into_iter().rev() {
+                        if moved.exists() && !orig.exists() {
+                            std::fs::rename(moved, orig)?;
+                        }
+                    }
+                }
+                UndoableAction::FastRecycle { items } => {
+                    restore_fast_recycled(&items)?;
+                }
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.services.undo.push_redo(action);
+                let idx = self.active_tab;
+                let side = self.active_tab_ref().active_side;
+                self.reload_pane(idx, side, cx);
+                self.push_toast(label, cx);
+            }
+            Err(e) => self.push_error(format!("撤销失败：{e}"), cx),
+        }
+    }
+
+    pub fn open_properties_dialog(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let p = entry.path.clone();
+        let is_dir = entry.is_dir();
+        let lockers = if is_dir {
+            Vec::new()
+        } else {
+            find_locking_processes(&p)
+        };
+        self.dialog = Some(DialogKind::Properties {
+            entry,
+            sha256: None,
+            hashing: false,
+            lockers,
+            dir_files: None,
+            dir_folders: None,
+            dir_bytes: None,
+        });
+        cx.notify();
+
+        if is_dir {
+            let p_bg = p.clone();
+            cx.spawn(async move |weak, cx| {
+                let sum = cx
+                    .background_executor()
+                    .spawn(async move { compute_folder_size(&p_bg, &AtomicBool::new(false)) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(DialogKind::Properties {
+                        entry: e,
+                        dir_files,
+                        dir_folders,
+                        dir_bytes,
+                        ..
+                    }) = &mut this.dialog
+                    {
+                        if e.path == p {
+                            if let Some(s) = sum {
+                                *dir_files = Some(s.files);
+                                *dir_folders = Some(s.folders);
+                                *dir_bytes = Some(s.bytes);
+                                cx.notify();
+                            }
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn compute_prop_sha256(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(DialogKind::Properties { hashing, .. }) = &mut self.dialog {
+            *hashing = true;
+        }
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let hex = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut f = std::fs::File::open(&path).ok()?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        let n = std::io::Read::read(&mut f, &mut buf).ok()?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Some(
+                        hasher
+                            .finalize()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>(),
+                    )
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(DialogKind::Properties {
+                    sha256, hashing, ..
+                }) = &mut this.dialog
+                {
+                    *hashing = false;
+                    *sha256 = hex.or_else(|| Some("计算失败".to_owned()));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_prop_attr(&mut self, bit: u32, cx: &mut Context<Self>) {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW, SetFileAttributesW,
+        };
+        use windows::core::PCWSTR;
+        let Some(DialogKind::Properties { entry, .. }) = &mut self.dialog else {
+            return;
+        };
+        let w = lumen_platform::wide::long_path(&entry.path);
+        unsafe {
+            let cur = GetFileAttributesW(PCWSTR(w.as_ptr()));
+            if cur == u32::MAX {
+                return;
+            }
+            let next = if cur & bit != 0 { cur & !bit } else { cur | bit };
+            if SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(next)).is_ok() {
+                entry.attrs = next;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn save_current_workspace(&mut self, name: &str, cx: &mut Context<Self>) {
+        if name.is_empty() {
+            return;
+        }
+        let ws = SavedWorkspace {
+            id: format!("ws-{}", self.services.alloc_id()),
+            name: name.to_owned(),
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| SavedTab {
+                    left_path: t.left.location.address_text(),
+                    right_path: t.right.as_ref().map(|r| r.location.address_text()),
+                    pinned: t.pinned,
+                    custom_title: t.custom_title.clone(),
+                })
+                .collect(),
+        };
+        self.services.settings.workspaces.push(ws);
+        let _ = self.services.settings.save();
+        self.push_toast(format!("已保存工作区：{name}"), cx);
+    }
+
+    pub fn load_workspace(&mut self, ws: &SavedWorkspace, cx: &mut Context<Self>) {
+        let mut new_tabs = Vec::new();
+        for st in &ws.tabs {
+            let id = self.services.alloc_id();
+            let left_loc = parse_saved_location(&st.left_path);
+            let right = st
+                .right_path
+                .as_ref()
+                .map(|rp| PaneState::new(parse_saved_location(rp), &self.services.settings));
+            new_tabs.push(TabState {
+                id,
+                pinned: st.pinned,
+                custom_title: st.custom_title.clone(),
+                left: PaneState::new(left_loc, &self.services.settings),
+                right,
+                active_side: PaneSide::Left,
+                compare_active: false,
+            });
+        }
+        if !new_tabs.is_empty() {
+            self.tabs = new_tabs;
+            self.active_tab = 0;
+            for i in 0..self.tabs.len() {
+                self.reload_pane(i, PaneSide::Left, cx);
+                if self.tabs[i].right.is_some() {
+                    self.reload_pane(i, PaneSide::Right, cx);
+                }
+            }
+            self.push_toast(format!("已打开工作区：{}", ws.name), cx);
+        }
+    }
+
+    pub fn execute_command(&mut self, cmd: CommandId, window: &mut Window, cx: &mut Context<Self>) {
+        match cmd {
+            CommandId::FocusAddress => {
+                let text = self.active_pane().location.address_text();
+                self.address_editing = true;
+                self.address_field.update(cx, |tf, cx| {
+                    tf.set_text(text, cx);
+                    tf.select_all_text(cx);
+                    tf.focus(window, cx);
+                });
+                cx.notify();
+            }
+            CommandId::FocusFilter => {
+                self.filter_field.update(cx, |tf, cx| {
+                    tf.select_all_text(cx);
+                    tf.focus(window, cx);
+                });
+            }
+            CommandId::GlobalSearch => {
+                let cur_q = self.filter_field.read(cx).text().to_owned();
+                self.navigate_active(
+                    Location::GlobalSearch {
+                        query: cur_q,
+                        scope: None,
+                    },
+                    true,
+                    cx,
+                );
+                self.filter_field.update(cx, |tf, cx| tf.focus(window, cx));
+            }
+            CommandId::QuickLook => {
+                if matches!(self.dialog, Some(DialogKind::QuickLook)) {
+                    self.dialog = None;
+                    cx.notify();
+                } else if self.active_pane().focused_entry().is_some() {
+                    self.dialog = Some(DialogKind::QuickLook);
+                    self.update_preview_for_selection(cx);
+                }
+            }
+            CommandId::Rename => {
+                let selected = self.active_pane().selected_entries();
+                if selected.len() > 1 {
+                    self.execute_command(CommandId::BatchRename, window, cx);
+                } else if let Some(first) = selected.first() {
+                    if let Some(parent) = first.path.parent() {
+                        if first.path.parent().is_some() && !matches!(self.active_pane().location, Location::RecycleBin | Location::Archive { .. }) {
+                            let _ = parent;
+                            let name = first.name.to_string();
+                            let stem_len = lumen_core::rename::split_stem_ext(&name, first.is_dir()).0.len();
+                            self.inline_rename_target = Some(first.path.clone());
+                            self.inline_rename_field.update(cx, |tf, cx| {
+                                tf.set_text(name, cx);
+                                tf.select_range(0..stem_len, cx);
+                                tf.focus(window, cx);
+                            });
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            CommandId::NewFolder | CommandId::NewTextFile => {
+                if let Some(dir) = self.active_pane().location.as_path().cloned() {
+                    let is_dir = cmd == CommandId::NewFolder;
+                    self.dialog = Some(DialogKind::NewItem { is_dir, parent: dir });
+                    self.dialog_inputs.new_item_name.update(cx, |tf, cx| {
+                        tf.set_text(if is_dir { "新建文件夹" } else { "新建文本文档.txt" }, cx);
+                        tf.select_all_text(cx);
+                        tf.focus(window, cx);
+                    });
+                    cx.notify();
+                }
+            }
+            CommandId::SaveWorkspace => {
+                self.dialog = Some(DialogKind::SaveWorkspace);
+                self.dialog_inputs.workspace_name.update(cx, |tf, cx| {
+                    tf.set_text("日常工作区", cx);
+                    tf.select_all_text(cx);
+                    tf.focus(window, cx);
+                });
+                cx.notify();
+            }
+            _ => self.execute_command_no_win(cmd, cx),
+        }
+    }
+
+    pub fn execute_command_no_win(&mut self, cmd: CommandId, cx: &mut Context<Self>) {
+        match cmd {
+            CommandId::NewTab => {
+                let loc = self.active_pane().location.clone();
+                let id = self.services.alloc_id();
+                let tab = TabState {
+                    id,
+                    pinned: false,
+                    custom_title: None,
+                    left: PaneState::new(loc, &self.services.settings),
+                    right: None,
+                    active_side: PaneSide::Left,
+                    compare_active: false,
+                };
+                self.tabs.push(tab);
+                self.active_tab = self.tabs.len() - 1;
+                let idx = self.active_tab;
+                self.reload_pane(idx, PaneSide::Left, cx);
+                self.save_session();
+                cx.notify();
+            }
+            CommandId::CloseTab => {
+                if self.tabs.len() <= 1 {
+                    return;
+                }
+                if self.active_tab_ref().pinned {
+                    self.push_toast("固定标签页需先取消固定", cx);
+                    return;
+                }
+                let removed = self.tabs.remove(self.active_tab);
+                self.closed_tabs.push(removed.left.location);
+                if self.active_tab >= self.tabs.len() {
+                    self.active_tab = self.tabs.len() - 1;
+                }
+                self.save_session();
+                cx.notify();
+            }
+            CommandId::ReopenClosedTab => {
+                if let Some(loc) = self.closed_tabs.pop() {
+                    let id = self.services.alloc_id();
+                    self.tabs.push(TabState {
+                        id,
+                        pinned: false,
+                        custom_title: None,
+                        left: PaneState::new(loc, &self.services.settings),
+                        right: None,
+                        active_side: PaneSide::Left,
+                        compare_active: false,
+                    });
+                    self.active_tab = self.tabs.len() - 1;
+                    let idx = self.active_tab;
+                    self.reload_pane(idx, PaneSide::Left, cx);
+                    cx.notify();
+                }
+            }
+            CommandId::ToggleDualPane => {
+                let settings = self.services.settings.clone();
+                let tab_idx = self.active_tab;
+                let opened_right = {
+                    let tab = &mut self.tabs[tab_idx];
+                    if tab.right.is_some() {
+                        tab.right = None;
+                        tab.active_side = PaneSide::Left;
+                        tab.compare_active = false;
+                        tab.left.compare_marks = None;
+                        false
+                    } else {
+                        let loc = tab.left.location.clone();
+                        tab.right = Some(PaneState::new(loc, &settings));
+                        true
+                    }
+                };
+                if opened_right {
+                    self.reload_pane(tab_idx, PaneSide::Right, cx);
+                }
+                self.save_session();
+                cx.notify();
+            }
+            CommandId::ToggleComparePanes => {
+                let tab = self.active_tab_mut();
+                if tab.right.is_none() {
+                    self.push_toast("请先开启双窗格视图 (Ctrl+\\)", cx);
+                    return;
+                }
+                tab.compare_active = !tab.compare_active;
+                tab.update_compare();
+                cx.notify();
+            }
+            CommandId::ToggleSidebar => {
+                self.services.settings.sidebar_visible = !self.services.settings.sidebar_visible;
+                let _ = self.services.settings.save();
+                cx.notify();
+            }
+            CommandId::TogglePreviewPane => {
+                self.services.settings.preview_open = !self.services.settings.preview_open;
+                let _ = self.services.settings.save();
+                self.update_preview_for_selection(cx);
+                cx.notify();
+            }
+            CommandId::ToggleShelf => {
+                self.shelf_open = !self.shelf_open;
+                cx.notify();
+            }
+            CommandId::Refresh => {
+                let evicted = self.services.thumbs.clear();
+                for ri in evicted {
+                    cx.drop_image(ri, None);
+                }
+                let idx = self.active_tab;
+                let side = self.active_tab_ref().active_side;
+                self.reload_pane(idx, side, cx);
+            }
+            CommandId::NavigateUp => {
+                match self.active_pane().location.clone() {
+                    Location::Path(p) => {
+                        if let Some(parent) = p.parent() {
+                            self.navigate_active(Location::Path(parent.to_path_buf()), true, cx);
+                        } else {
+                            self.navigate_active(Location::Home, true, cx);
+                        }
+                    }
+                    Location::Archive {
+                        archive_path,
+                        inner_dir,
+                    } => {
+                        if inner_dir.is_empty() {
+                            if let Some(parent) = archive_path.parent() {
+                                self.navigate_active(Location::Path(parent.to_path_buf()), true, cx);
+                            }
+                        } else {
+                            let up = inner_dir
+                                .rsplit_once('/')
+                                .map(|(p, _)| p.to_owned())
+                                .unwrap_or_default();
+                            self.navigate_active(
+                                Location::Archive {
+                                    archive_path,
+                                    inner_dir: up,
+                                },
+                                true,
+                                cx,
+                            );
+                        }
+                    }
+                    Location::GlobalSearch { .. } | Location::RecycleBin => {
+                        self.navigate_active(Location::Home, true, cx);
+                    }
+                    Location::Home => {}
+                }
+            }
+            CommandId::NavigateBack => {
+                if let Some(loc) = self.active_pane_mut().history.back() {
+                    self.navigate_active(loc, false, cx);
+                }
+            }
+            CommandId::NavigateForward => {
+                if let Some(loc) = self.active_pane_mut().history.forward() {
+                    self.navigate_active(loc, false, cx);
+                }
+            }
+            CommandId::BatchRename => {
+                let Some(dir) = self.active_pane().location.as_path().cloned() else {
+                    self.push_toast("请在本地文件夹中使用批量重命名", cx);
+                    return;
+                };
+                let selected = self.active_pane().selected_entries();
+                if selected.is_empty() {
+                    self.push_toast("请先选择要重命名的文件或文件夹", cx);
+                    return;
+                }
+                let sel_set: HashSet<PathBuf> = selected.iter().map(|e| e.path.clone()).collect();
+                let siblings: Vec<String> = self
+                    .active_pane()
+                    .raw_entries
+                    .iter()
+                    .filter(|e| !sel_set.contains(&e.path))
+                    .map(|e| e.name.to_string())
+                    .collect();
+                let inputs: Vec<RenameInput> = selected
+                    .iter()
+                    .map(|e| RenameInput {
+                        name: e.name.to_string(),
+                        is_dir: e.is_dir(),
+                        modified_ms: e.modified_ms,
+                        created_ms: e.created_ms,
+                    })
+                    .collect();
+                let spec = RenameSpec {
+                    mode: RenameMode::Template {
+                        pattern: self.dialog_inputs.rename_pattern.read(cx).text().to_owned(),
+                        start: 1,
+                        step: 1,
+                    },
+                    include_ext: false,
+                    existing_siblings: siblings.clone(),
+                };
+                let preview = preview_rename(&inputs, &spec);
+                self.dialog = Some(DialogKind::BatchRename {
+                    parent: dir,
+                    inputs,
+                    existing_siblings: siblings,
+                    tab: 1,
+                    include_ext: false,
+                    case_insensitive: true,
+                    use_regex: false,
+                    case_mode: CaseMode::Lower,
+                    preview,
+                    error_msg: None,
+                });
+                cx.notify();
+            }
+            CommandId::Copy | CommandId::Cut => {
+                let paths: Vec<PathBuf> = self
+                    .active_pane()
+                    .selected_entries()
+                    .into_iter()
+                    .map(|e| e.path)
+                    .collect();
+                if paths.is_empty() {
+                    return;
+                }
+                let is_cut = cmd == CommandId::Cut;
+                match write_files_to_clipboard(&paths, is_cut) {
+                    Ok(()) => self.push_toast(
+                        format!(
+                            "{} {} 项到剪贴板",
+                            if is_cut { "已剪切" } else { "已复制" },
+                            paths.len()
+                        ),
+                        cx,
+                    ),
+                    Err(e) => self.push_error(format!("剪贴板操作失败：{e}"), cx),
+                }
+            }
+            CommandId::Paste => {
+                let Some(dest) = self.active_pane().location.as_path().cloned() else {
+                    return;
+                };
+                if let Some(cb) = read_files_from_clipboard() {
+                    let op = if cb.is_cut {
+                        TransferOp::Move
+                    } else {
+                        TransferOp::Copy
+                    };
+                    self.begin_transfer(op, cb.paths, dest, cx);
+                } else {
+                    self.push_toast("剪贴板中没有可粘贴的文件", cx);
+                }
+            }
+            CommandId::CopyPath => {
+                let selected = self.active_pane().selected_entries();
+                let text = if selected.is_empty() {
+                    self.active_pane().location.address_text()
+                } else {
+                    selected
+                        .iter()
+                        .map(|e| e.path.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\r\n")
+                };
+                if copy_text_to_clipboard(&text).is_ok() {
+                    self.push_toast("已复制路径到剪贴板", cx);
+                }
+            }
+            CommandId::SelectAll => {
+                self.active_pane_mut().select_all();
+                cx.notify();
+            }
+            CommandId::DeleteToBin => {
+                let paths: Vec<PathBuf> = self
+                    .active_pane()
+                    .selected_entries()
+                    .into_iter()
+                    .map(|e| e.path)
+                    .collect();
+                if paths.is_empty() {
+                    return;
+                }
+                if matches!(self.active_pane().location, Location::RecycleBin) {
+                    self.execute_command_no_win(CommandId::DeletePermanent, cx);
+                    return;
+                }
+                self.recycle_paths(paths, cx);
+            }
+            CommandId::DeletePermanent => {
+                let entries = self.active_pane().selected_entries();
+                if entries.is_empty() {
+                    return;
+                }
+                let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+                let summary = format!("{} 项（约 {}）", entries.len(), format_size(total_bytes));
+                let paths = entries.into_iter().map(|e| e.path).collect();
+                self.dialog = Some(DialogKind::ConfirmPermanentDelete { paths, summary });
+                cx.notify();
+            }
+            CommandId::Undo => {
+                self.perform_undo(cx);
+            }
+            CommandId::Properties => {
+                if let Some(entry) = self.active_pane().focused_entry().cloned() {
+                    self.open_properties_dialog(entry, cx);
+                }
+            }
+            CommandId::OpenInTerminal => {
+                let dir = self
+                    .active_pane()
+                    .location
+                    .as_path()
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(r"C:\"));
+                if let Err(e) = open_terminal_in(&dir, "pwsh") {
+                    self.push_error(format!("启动终端失败：{e}"), cx);
+                }
+            }
+            CommandId::ViewDetails => self.set_pane_view_mode(ViewMode::Details, cx),
+            CommandId::ViewGrid => self.set_pane_view_mode(ViewMode::Grid, cx),
+            CommandId::ViewPhotoWall => self.set_pane_view_mode(ViewMode::PhotoWall, cx),
+            CommandId::ToggleHidden => {
+                self.services.settings.show_hidden = !self.services.settings.show_hidden;
+                let sh = self.services.settings.show_hidden;
+                for t in &mut self.tabs {
+                    t.left.filter.show_hidden = sh;
+                    t.left.recompute_visible();
+                    if let Some(ref mut r) = t.right {
+                        r.filter.show_hidden = sh;
+                        r.recompute_visible();
+                    }
+                }
+                let _ = self.services.settings.save();
+                cx.notify();
+            }
+            CommandId::CompressZip => {
+                let selected = self.active_pane().selected_entries();
+                if selected.is_empty() {
+                    return;
+                }
+                let Some(dir) = self.active_pane().location.as_path().cloned() else {
+                    return;
+                };
+                let first_name = selected[0].name.to_string();
+                let stem = lumen_core::rename::split_stem_ext(&first_name, selected[0].is_dir()).0;
+                let mut zip_path = dir.join(format!("{stem}.zip"));
+                if zip_path.exists() {
+                    zip_path = lumen_platform::transfer::unique_keep_both_path(&zip_path);
+                }
+                let srcs: Vec<PathBuf> = selected.into_iter().map(|e| e.path).collect();
+                let tab_idx = self.active_tab;
+                let side = self.active_tab_ref().active_side;
+                self.push_toast("正在后台压缩 ZIP…", cx);
+                cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            lumen_formats::archive::create_zip_archive(
+                                &srcs,
+                                &zip_path,
+                                &AtomicBool::new(false),
+                            )
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(n) => {
+                            this.reload_pane(tab_idx, side, cx);
+                            this.push_toast(format!("已打包 {n} 个文件为 ZIP"), cx);
+                        }
+                        Err(e) => this.push_error(format!("压缩失败：{e}"), cx),
+                    });
+                })
+                .detach();
+            }
+            CommandId::ExtractHere => {
+                let Some(entry) = self.active_pane().focused_entry().cloned() else {
+                    return;
+                };
+                let Some(parent) = entry.path.parent().map(PathBuf::from) else {
+                    return;
+                };
+                let stem = lumen_core::rename::split_stem_ext(&entry.name, false).0.to_owned();
+                let dest = parent.join(stem);
+                let ap = entry.path;
+                let tab_idx = self.active_tab;
+                let side = self.active_tab_ref().active_side;
+                self.push_toast("正在后台解压…", cx);
+                cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            lumen_formats::archive::extract_archive(&ap, &dest, &AtomicBool::new(false))
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(n) => {
+                            this.reload_pane(tab_idx, side, cx);
+                            this.push_toast(format!("已解压 {n} 个文件"), cx);
+                        }
+                        Err(e) => this.push_error(format!("解压失败：{e}"), cx),
+                    });
+                })
+                .detach();
+            }
+            CommandId::AnalyzeSpace => {
+                let root = self
+                    .active_pane()
+                    .location
+                    .as_path()
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(r"C:\"));
+                self.dialog = Some(DialogKind::SpaceAnalyzer {
+                    root: root.clone(),
+                    loading: true,
+                    report: None,
+                    rects: Vec::new(),
+                });
+                cx.notify();
+                cx.spawn(async move |weak, cx| {
+                    let rep = cx
+                        .background_executor()
+                        .spawn(async move {
+                            analyze_directory_space(&root, &AtomicBool::new(false), 20)
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(DialogKind::SpaceAnalyzer {
+                            loading,
+                            report,
+                            rects,
+                            ..
+                        }) = &mut this.dialog
+                        {
+                            *loading = false;
+                            if let Some(r) = rep {
+                                *rects = compute_treemap_rects(&r, 700.0, 180.0);
+                                *report = Some(r);
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            CommandId::FindDuplicates => {
+                let Some(root) = self.active_pane().location.as_path().cloned() else {
+                    self.push_toast("请先打开要检查的本地目录", cx);
+                    return;
+                };
+                self.dialog = Some(DialogKind::DuplicateFinder {
+                    root: root.clone(),
+                    loading: true,
+                    groups: Vec::new(),
+                    empty_folders: Vec::new(),
+                    selected_for_bin: HashSet::new(),
+                });
+                cx.notify();
+                cx.spawn(async move |weak, cx| {
+                    let (groups, empties) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let cancel = AtomicBool::new(false);
+                            let g = lumen_platform::dedup::find_duplicate_files(&root, 1024, &cancel);
+                            let e = lumen_platform::dedup::find_empty_folders(&root, &cancel);
+                            (g, e)
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(DialogKind::DuplicateFinder {
+                            loading,
+                            groups: dg,
+                            empty_folders,
+                            ..
+                        }) = &mut this.dialog
+                        {
+                            *loading = false;
+                            *dg = groups;
+                            *empty_folders = empties;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            CommandId::OpenSettings => {
+                self.dialog = Some(DialogKind::Settings);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        if key == "escape" {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                cx.notify();
+                return;
+            }
+            if self.tools_menu_open {
+                self.tools_menu_open = false;
+                cx.notify();
+                return;
+            }
+            if self.dialog.is_some() {
+                self.dialog = None;
+                cx.notify();
+                return;
+            }
+        }
+
+        if matches!(self.dialog, Some(DialogKind::QuickLook)) {
+            match key {
+                "space" => {
+                    self.dialog = None;
+                    cx.notify();
+                    return;
+                }
+                "left" | "up" => {
+                    self.step_quick_look(-1, cx);
+                    return;
+                }
+                "right" | "down" => {
+                    self.step_quick_look(1, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if mods.control && mods.shift {
+            match key {
+                "p" => {
+                    self.dialog = Some(DialogKind::CommandPalette);
+                    self.dialog_inputs.palette_query.update(cx, |tf, cx| {
+                        tf.set_text("", cx);
+                        tf.focus(window, cx);
+                    });
+                    cx.notify();
+                    return;
+                }
+                "t" => {
+                    self.execute_command(CommandId::ReopenClosedTab, window, cx);
+                    return;
+                }
+                "n" => {
+                    self.execute_command(CommandId::NewFolder, window, cx);
+                    return;
+                }
+                "c" => {
+                    self.execute_command(CommandId::CopyPath, window, cx);
+                    return;
+                }
+                "1" | "!" => {
+                    self.execute_command(CommandId::ViewDetails, window, cx);
+                    return;
+                }
+                "2" | "@" => {
+                    self.execute_command(CommandId::ViewGrid, window, cx);
+                    return;
+                }
+                "3" | "#" => {
+                    self.execute_command(CommandId::ViewPhotoWall, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if mods.control && !mods.alt {
+            match key {
+                "t" => {
+                    self.execute_command(CommandId::NewTab, window, cx);
+                    return;
+                }
+                "w" => {
+                    self.execute_command(CommandId::CloseTab, window, cx);
+                    return;
+                }
+                "\\" => {
+                    self.execute_command(CommandId::ToggleDualPane, window, cx);
+                    return;
+                }
+                "b" => {
+                    self.execute_command(CommandId::ToggleSidebar, window, cx);
+                    return;
+                }
+                "l" => {
+                    self.execute_command(CommandId::FocusAddress, window, cx);
+                    return;
+                }
+                "f" => {
+                    self.execute_command(CommandId::FocusFilter, window, cx);
+                    return;
+                }
+                "k" => {
+                    self.execute_command(CommandId::GlobalSearch, window, cx);
+                    return;
+                }
+                "r" => {
+                    self.execute_command(CommandId::BatchRename, window, cx);
+                    return;
+                }
+                "h" => {
+                    self.execute_command(CommandId::ToggleHidden, window, cx);
+                    return;
+                }
+                "," => {
+                    self.execute_command(CommandId::OpenSettings, window, cx);
+                    return;
+                }
+                "1" => {
+                    self.execute_command(CommandId::ViewDetails, window, cx);
+                    return;
+                }
+                "2" => {
+                    self.execute_command(CommandId::ViewGrid, window, cx);
+                    return;
+                }
+                "3" => {
+                    self.execute_command(CommandId::ViewPhotoWall, window, cx);
+                    return;
+                }
+                "a" => {
+                    self.execute_command(CommandId::SelectAll, window, cx);
+                    return;
+                }
+                "c" => {
+                    self.execute_command(CommandId::Copy, window, cx);
+                    return;
+                }
+                "x" => {
+                    self.execute_command(CommandId::Cut, window, cx);
+                    return;
+                }
+                "v" => {
+                    self.execute_command(CommandId::Paste, window, cx);
+                    return;
+                }
+                "z" => {
+                    self.execute_command(CommandId::Undo, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if mods.alt && !mods.control {
+            match key {
+                "left" => {
+                    self.execute_command(CommandId::NavigateBack, window, cx);
+                    return;
+                }
+                "right" => {
+                    self.execute_command(CommandId::NavigateForward, window, cx);
+                    return;
+                }
+                "up" => {
+                    self.execute_command(CommandId::NavigateUp, window, cx);
+                    return;
+                }
+                "d" => {
+                    self.execute_command(CommandId::FocusAddress, window, cx);
+                    return;
+                }
+                "p" => {
+                    self.execute_command(CommandId::TogglePreviewPane, window, cx);
+                    return;
+                }
+                "s" => {
+                    self.execute_command(CommandId::ToggleShelf, window, cx);
+                    return;
+                }
+                "c" => {
+                    self.execute_command(CommandId::ToggleComparePanes, window, cx);
+                    return;
+                }
+                "t" => {
+                    self.execute_command(CommandId::OpenInTerminal, window, cx);
+                    return;
+                }
+                "enter" => {
+                    self.execute_command(CommandId::Properties, window, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if self.dialog.is_some() || self.address_editing || self.inline_rename_target.is_some() {
+            return;
+        }
+
+        match key {
+            "space" => {
+                self.execute_command(CommandId::QuickLook, window, cx);
+            }
+            "f2" => {
+                self.execute_command(CommandId::Rename, window, cx);
+            }
+            "f5" => {
+                self.execute_command(CommandId::Refresh, window, cx);
+            }
+            "delete" => {
+                if mods.shift {
+                    self.execute_command(CommandId::DeletePermanent, window, cx);
+                } else {
+                    self.execute_command(CommandId::DeleteToBin, window, cx);
+                }
+            }
+            "backspace" => {
+                self.execute_command(CommandId::NavigateUp, window, cx);
+            }
+            "enter" => {
+                if let Some(entry) = self.active_pane().focused_entry().cloned() {
+                    self.open_entry(&entry, cx);
+                }
+            }
+            "up" => self.move_list_cursor(-1, mods.shift, cx),
+            "down" => self.move_list_cursor(1, mods.shift, cx),
+            "home" => self.jump_list_cursor(0, mods.shift, cx),
+            "end" => {
+                let len = self.active_pane().visible_entries.len();
+                if len > 0 {
+                    self.jump_list_cursor(len - 1, mods.shift, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn move_list_cursor(&mut self, delta: isize, shift: bool, cx: &mut Context<Self>) {
+        let len = self.active_pane().visible_entries.len();
+        if len == 0 {
+            return;
+        }
+        let next = match self.active_pane().cursor_idx {
+            Some(c) => (c as isize + delta).clamp(0, (len - 1) as isize) as usize,
+            None => 0,
+        };
+        self.jump_list_cursor(next, shift, cx);
+    }
+
+    fn jump_list_cursor(&mut self, idx: usize, shift: bool, cx: &mut Context<Self>) {
+        let pane = self.active_pane_mut();
+        if idx >= pane.visible_entries.len() {
+            return;
+        }
+        if shift {
+            pane.range_select(idx);
+        } else {
+            pane.select_single(idx);
+        }
+        pane.list_scroll.scroll_to_item(idx, ScrollStrategy::Top);
+        self.update_preview_for_selection(cx);
+        cx.notify();
+    }
+
+    fn render_top_tabs(&mut self, pal: &ThemePalette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let is_max = window.is_maximized();
+        div()
+            .h(scaled_px(38.0))
+            .w_full()
+            .bg(pal.frame)
+            .border_b_1()
+            .border_color(pal.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(scaled_px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(4.0))
+                    .window_control_area(WindowControlArea::Drag)
+                    .children(self.tabs.iter().enumerate().map(|(i, tab)| {
+                        let active = i == self.active_tab;
+                        let bg = if active { pal.surface } else { pal.frame };
+                        let border = if active { pal.line_strong } else { pal.frame };
+                        let hover = pal.wash;
+                        let close_vis = self.tabs.len() > 1 && !tab.pinned;
+                        div()
+                            .id(("tab-item", tab.id))
+                            .h(scaled_px(28.0))
+                            .min_w(scaled_px(96.0))
+                            .max_w(scaled_px(210.0))
+                            .px(scaled_px(10.0))
+                            .rounded(scaled_px(6.0))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(scaled_px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active_tab = i;
+                                this.update_preview_for_selection(cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(scaled_px(5.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .when(tab.pinned, |d| {
+                                        d.child(div().text_size(scaled_px(10.0)).text_color(pal.accent).child("📌"))
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .whitespace_nowrap()
+                                            .text_size(scaled_px(12.0))
+                                            .font_weight(if active { FW_SEMIBOLD } else { FW_MEDIUM })
+                                            .text_color(if active { pal.text } else { pal.text_muted })
+                                            .child(tab.title()),
+                                    ),
+                            )
+                            .when(close_vis, |d| {
+                                d.child(
+                                    div()
+                                        .id(("tab-close", tab.id))
+                                        .w(scaled_px(16.0))
+                                        .h(scaled_px(16.0))
+                                        .rounded(scaled_px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(scaled_px(11.0))
+                                        .text_color(pal.text_subtle)
+                                        .hover(|s| s.bg(pal.wash_strong).text_color(pal.text))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.tabs.len() > 1 {
+                                                let rem = this.tabs.remove(i);
+                                                this.closed_tabs.push(rem.left.location);
+                                                if this.active_tab >= this.tabs.len() {
+                                                    this.active_tab = this.tabs.len() - 1;
+                                                }
+                                                this.save_session();
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child("✕"),
+                                )
+                            })
+                    }))
+                    .child(
+                        icon_btn("new-tab-btn", "+", false, false, pal).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.execute_command(CommandId::NewTab, window, cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("win-min")
+                            .w(scaled_px(42.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(scaled_px(12.0))
+                            .text_color(pal.text_muted)
+                            .hover(|s| s.bg(pal.wash))
+                            .window_control_area(WindowControlArea::Min)
+                            .child("─"),
+                    )
+                    .child(
+                        div()
+                            .id("win-max")
+                            .w(scaled_px(42.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(scaled_px(12.0))
+                            .text_color(pal.text_muted)
+                            .hover(|s| s.bg(pal.wash))
+                            .window_control_area(WindowControlArea::Max)
+                            .child(if is_max { "❐" } else { "□" }),
+                    )
+                    .child(
+                        div()
+                            .id("win-close")
+                            .w(scaled_px(44.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(scaled_px(13.0))
+                            .text_color(pal.text_muted)
+                            .hover(|s| s.bg(pal.danger).text_color(pal.on_accent))
+                            .window_control_area(WindowControlArea::Close)
+                            .child("✕"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_toolbar(&mut self, pal: &ThemePalette, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.active_pane();
+        let can_back = pane.history.can_back();
+        let can_fwd = pane.history.can_forward();
+        let can_up = !matches!(pane.location, Location::Home);
+        let view_mode = pane.view_mode;
+        let is_dual = self.active_tab_ref().right.is_some();
+        let preview_open = self.services.settings.preview_open;
+        let sidebar_vis = self.services.settings.sidebar_visible;
+        let is_global_search = matches!(pane.location, Location::GlobalSearch { .. });
+        let cur_loc = pane.location.clone();
+
+        let breadcrumb_el = if self.address_editing {
+            div().flex_1().min_w_0().child(self.address_field.clone()).into_any_element()
+        } else {
+            let mut crumbs = location_breadcrumbs(&cur_loc);
+            let max_crumbs = if is_dual || preview_open { 4 } else { 6 };
+            if crumbs.len() > max_crumbs {
+                let tail_start = crumbs.len() - (max_crumbs - 2);
+                let mut compact = Vec::with_capacity(max_crumbs);
+                compact.push(crumbs[0].clone());
+                compact.push(("…".to_owned(), crumbs[tail_start - 1].1.clone()));
+                compact.extend(crumbs.drain(tail_start..));
+                crumbs = compact;
+            }
+            div()
+                .id("addr-bar")
+                .flex_1()
+                .min_w_0()
+                .h(scaled_px(30.0))
+                .px(scaled_px(8.0))
+                .rounded(scaled_px(6.0))
+                .bg(pal.input_bg)
+                .border_1()
+                .border_color(pal.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(scaled_px(4.0))
+                .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
+                    if ev.click_count() >= 2 {
+                        this.execute_command(CommandId::FocusAddress, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(scaled_px(2.0))
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .children(crumbs.into_iter().enumerate().map(|(i, (label, target_loc))| {
+                            let hover = pal.wash_strong;
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(2.0))
+                                .flex_shrink_0()
+                                .when(i > 0, |d| {
+                                    d.child(div().text_size(scaled_px(11.0)).text_color(pal.text_subtle).child("›"))
+                                })
+                                .child(
+                                    div()
+                                        .id(("crumb", i))
+                                        .px(scaled_px(6.0))
+                                        .py(scaled_px(3.0))
+                                        .rounded(scaled_px(4.0))
+                                        .whitespace_nowrap()
+                                        .text_size(scaled_px(12.0))
+                                        .text_color(pal.text)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.navigate_active(target_loc.clone(), true, cx);
+                                        }))
+                                        .child(label),
+                                )
+                        })),
+                )
+                .child(
+                    icon_btn("addr-edit", "✎", false, false, pal).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.execute_command(CommandId::FocusAddress, window, cx);
+                        },
+                    )),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .h(scaled_px(42.0))
+            .w_full()
+            .px(scaled_px(10.0))
+            .bg(pal.surface)
+            .border_b_1()
+            .border_color(pal.line)
+            .flex()
+            .items_center()
+            .gap(scaled_px(6.0))
+            .child(
+                icon_btn("nav-side", "◧", sidebar_vis, false, pal).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.execute_command(CommandId::ToggleSidebar, window, cx);
+                    },
+                )),
+            )
+            .child(
+                icon_btn("nav-back", "←", false, !can_back, pal).when(can_back, |b| {
+                    b.on_click(cx.listener(|this, _, window, cx| {
+                        this.execute_command(CommandId::NavigateBack, window, cx);
+                    }))
+                }),
+            )
+            .child(
+                icon_btn("nav-fwd", "→", false, !can_fwd, pal).when(can_fwd, |b| {
+                    b.on_click(cx.listener(|this, _, window, cx| {
+                        this.execute_command(CommandId::NavigateForward, window, cx);
+                    }))
+                }),
+            )
+            .child(
+                icon_btn("nav-up", "↑", false, !can_up, pal).when(can_up, |b| {
+                    b.on_click(cx.listener(|this, _, window, cx| {
+                        this.execute_command(CommandId::NavigateUp, window, cx);
+                    }))
+                }),
+            )
+            .child(
+                icon_btn("nav-ref", "↻", false, false, pal).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.execute_command(CommandId::Refresh, window, cx);
+                    },
+                )),
+            )
+            .child(breadcrumb_el)
+            .child(
+                div()
+                    .w(scaled_px(210.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(4.0))
+                    .child(div().flex_1().min_w_0().child(self.filter_field.clone()))
+                    .child(
+                        toolbar_chip("search-scope", if is_global_search { "全盘" } else { "当前" }, is_global_search, pal)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if matches!(this.active_pane().location, Location::GlobalSearch { .. }) {
+                                    this.execute_command(CommandId::NavigateBack, window, cx);
+                                } else {
+                                    this.execute_command(CommandId::GlobalSearch, window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(4.0))
+                    .flex_shrink_0()
+                    .child(toolbar_chip("vm-det", "详情", view_mode == ViewMode::Details, pal).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.execute_command(CommandId::ViewDetails, window, cx);
+                        }),
+                    ))
+                    .child(toolbar_chip("vm-grd", "网格", view_mode == ViewMode::Grid, pal).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.execute_command(CommandId::ViewGrid, window, cx);
+                        }),
+                    ))
+                    .child(toolbar_chip("vm-wall", "照片墙", view_mode == ViewMode::PhotoWall, pal).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.execute_command(CommandId::ViewPhotoWall, window, cx);
+                        }),
+                    ))
+                    .child(toolbar_chip("dual-btn", "双栏", is_dual, pal).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.execute_command(CommandId::ToggleDualPane, window, cx);
+                        },
+                    )))
+                    .child(toolbar_chip("prev-btn", "预览", preview_open, pal).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.execute_command(CommandId::TogglePreviewPane, window, cx);
+                        },
+                    )))
+                    .child(toolbar_chip("tools-btn", "工具 ▾", self.tools_menu_open, pal).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.tools_menu_open = !this.tools_menu_open;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        icon_btn("settings-btn", "⚙", false, false, pal).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.execute_command(CommandId::OpenSettings, window, cx);
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar(&mut self, pal: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let cur_loc = self.active_pane().location.clone();
+        let favs = self.services.settings.favorites.clone();
+        let workspaces = self.services.settings.workspaces.clone();
+        let quick = system_quick_places();
+        let drives = self.services.drives.clone();
+        let hover = pal.wash;
+
+        let nav_row = |id: (&'static str, usize), icon: &'static str, label: String, active: bool| {
+            div()
+                .id(id)
+                .h(scaled_px(28.0))
+                .px(scaled_px(8.0))
+                .rounded(scaled_px(6.0))
+                .flex()
+                .items_center()
+                .gap(scaled_px(8.0))
+                .bg(if active { pal.selection } else { pal.sidebar })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(div().text_size(scaled_px(13.0)).flex_shrink_0().child(icon))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_size(scaled_px(13.0))
+                        .font_weight(if active { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                        .text_color(if active { pal.accent } else { pal.text })
+                        .child(label),
+                )
+        };
+
+        div()
+            .id("sidebar-scroll")
+            .w(scaled_px(self.services.settings.sidebar_width))
+            .h_full()
+            .flex_shrink_0()
+            .bg(pal.sidebar)
+            .border_r_1()
+            .border_color(pal.line)
+            .overflow_y_scroll()
+            .p(scaled_px(8.0))
+            .flex()
+            .flex_col()
+            .gap(scaled_px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(2.0))
+                    .child(
+                        nav_row(("sb-home", 0), "⌂", "主页".into(), cur_loc == Location::Home).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.navigate_active(Location::Home, true, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        nav_row(
+                            ("sb-bin", 0),
+                            "🗑",
+                            "回收站".into(),
+                            cur_loc == Location::RecycleBin,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.navigate_active(Location::RecycleBin, true, cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(3.0))
+                    .child(
+                        div()
+                            .px(scaled_px(8.0))
+                            .text_size(scaled_px(11.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text_subtle)
+                            .child("收藏夹"),
+                    )
+                    .children(favs.into_iter().enumerate().map(|(i, f)| {
+                        let active = cur_loc.as_path() == Some(&f.path);
+                        let p = f.path.clone();
+                        let p_rm = f.path.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(scaled_px(2.0))
+                            .child(
+                                div().min_w_0().flex_1().child(
+                                    nav_row(("sb-fav", i), "★", f.name, active).on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.navigate_active(Location::Path(p.clone()), true, cx);
+                                        },
+                                    )),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id(("sb-fav-rm", i))
+                                    .px(scaled_px(5.0))
+                                    .py(scaled_px(4.0))
+                                    .rounded(scaled_px(4.0))
+                                    .text_size(scaled_px(11.0))
+                                    .text_color(pal.text_subtle)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover).text_color(pal.danger))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.services.settings.favorites.retain(|it| it.path != p_rm);
+                                        let _ = this.services.settings.save();
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            )
+                    })),
+            )
+            .when(!workspaces.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(scaled_px(3.0))
+                        .child(
+                            div()
+                                .px(scaled_px(8.0))
+                                .text_size(scaled_px(11.0))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(pal.text_subtle)
+                                .child("工作区"),
+                        )
+                        .children(workspaces.into_iter().enumerate().map(|(i, ws)| {
+                            let ws_clone = ws.clone();
+                            let ws_name_rm = ws.name.clone();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(2.0))
+                                .child(
+                                    div().min_w_0().flex_1().child(
+                                        nav_row(("sb-ws", i), "🗂", ws.name, false).on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.load_workspace(&ws_clone, cx);
+                                            },
+                                        )),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("sb-ws-rm", i))
+                                        .px(scaled_px(5.0))
+                                        .py(scaled_px(4.0))
+                                        .rounded(scaled_px(4.0))
+                                        .text_size(scaled_px(11.0))
+                                        .text_color(pal.text_subtle)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover).text_color(pal.danger))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.services.settings.workspaces.retain(|w| w.name != ws_name_rm);
+                                            let _ = this.services.settings.save();
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                )
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(3.0))
+                    .child(
+                        div()
+                            .px(scaled_px(8.0))
+                            .text_size(scaled_px(11.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text_subtle)
+                            .child("快速访问"),
+                    )
+                    .children(quick.into_iter().enumerate().map(|(i, q)| {
+                        let active = cur_loc.as_path() == Some(&q.path);
+                        let p = q.path.clone();
+                        nav_row(("sb-qk", i), "📁", q.name.to_owned(), active).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.navigate_active(Location::Path(p.clone()), true, cx);
+                            }),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(4.0))
+                    .child(
+                        div()
+                            .px(scaled_px(8.0))
+                            .text_size(scaled_px(11.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text_subtle)
+                            .child("此电脑"),
+                    )
+                    .children(drives.into_iter().enumerate().map(|(i, d)| {
+                        let active = cur_loc.as_path() == Some(&d.root);
+                        let root = d.root.clone();
+                        let eject_root = d.root.clone();
+                        let ratio = if d.total_bytes > 0 {
+                            (d.used_bytes() as f32 / d.total_bytes as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let is_rem = d.kind == DriveKind::Removable;
+                        div()
+                            .id(("sb-drv", i))
+                            .px(scaled_px(8.0))
+                            .py(scaled_px(6.0))
+                            .rounded(scaled_px(6.0))
+                            .bg(if active { pal.selection } else { pal.sidebar })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate_active(Location::Path(root.clone()), true, cx);
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(scaled_px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(scaled_px(4.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(scaled_px(12.0))
+                                            .font_weight(FW_MEDIUM)
+                                            .text_color(if active { pal.accent } else { pal.text })
+                                            .child(d.display_name()),
+                                    )
+                                    .when(is_rem, |b| {
+                                        b.child(
+                                            div()
+                                                .id(("eject", i))
+                                                .text_size(scaled_px(11.0))
+                                                .text_color(pal.text_subtle)
+                                                .hover(|s| s.text_color(pal.text))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    match eject_drive(&eject_root) {
+                                                        Ok(()) => {
+                                                            this.services.drives = list_drives();
+                                                            this.push_toast("已安全弹出设备", cx);
+                                                        }
+                                                        Err(e) => this.push_error(format!("弹出失败：{e}"), cx),
+                                                    }
+                                                }))
+                                                .child("⏏"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(gpui::px(3.0))
+                                    .rounded_full()
+                                    .bg(pal.wash_strong)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(ratio))
+                                            .bg(if ratio > 0.9 { pal.danger } else { pal.accent }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(scaled_px(11.0))
+                                    .text_color(pal.text_subtle)
+                                    .child(format!("可用 {} / {}", format_size(d.free_bytes), format_size(d.total_bytes))),
+                            )
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_pane(
+        &mut self,
+        side: PaneSide,
+        pane_content_w: f32,
+        pal: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dual = self.active_tab_ref().right.is_some();
+        let is_active_pane = self.active_tab_ref().active_side == side;
+        let compare_active = self.active_tab_ref().compare_active;
+
+        let pane_ref = match side {
+            PaneSide::Right => self.active_tab_ref().right.as_ref().unwrap(),
+            PaneSide::Left => &self.active_tab_ref().left,
+        };
+
+        let loc = pane_ref.location.clone();
+        let loading = pane_ref.loading;
+        let err = pane_ref.error.clone();
+        let view_mode = pane_ref.view_mode;
+        let sort = pane_ref.sort;
+        let entries = pane_ref.visible_entries.clone();
+        let selection = pane_ref.selection.clone();
+        let cursor_idx = pane_ref.cursor_idx;
+        let list_scroll = pane_ref.list_scroll.clone();
+        let grid_scroll = pane_ref.grid_scroll.clone();
+        let grid_size = pane_ref.grid_size;
+        let cur_cat = pane_ref.filter.category;
+        let cur_aspect = pane_ref.filter.aspect;
+        let compare_marks = pane_ref.compare_marks.clone();
+        let compare_only_diffs = pane_ref.compare_only_diffs;
+
+        // Pump thumbnails/media probes cleanly for visible views
+        if view_mode != ViewMode::Details {
+            let cap = if view_mode == ViewMode::PhotoWall { 40 } else { 32 };
+            for e in entries.iter().take(cap) {
+                self.request_thumbnail_if_needed(e, 240, cx);
+            }
+        } else if self.services.settings.columns.show_media {
+            for e in entries.iter().take(24) {
+                self.request_media_probe_if_needed(e, cx);
+            }
+        }
+
+        let body_el = if loc == Location::Home {
+            self.render_home_content(pal, cx)
+        } else if let Some(msg) = err {
+            empty_state(
+                "⚠",
+                "无法打开此位置",
+                msg,
+                Some(
+                    action_button("retry-loc", "重试", ButtonTone::Secondary, false, pal)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_tab_mut().active_side = side;
+                            let idx = this.active_tab;
+                            this.reload_pane(idx, side, cx);
+                        }))
+                        .into_any_element(),
+                ),
+                pal,
+            )
+            .into_any_element()
+        } else if entries.is_empty() && loading {
+            empty_state("⏳", "正在加载目录…", "后台枚举中，界面保持流畅响应", None, pal).into_any_element()
+        } else if entries.is_empty() {
+            empty_state(
+                "📂",
+                "此位置为空",
+                "没有符合当前条件的文件或文件夹",
+                None,
+                pal,
+            )
+            .into_any_element()
+        } else {
+            match view_mode {
+                ViewMode::Details => self.render_details_list(
+                    side,
+                    pane_content_w,
+                    &entries,
+                    &selection,
+                    cursor_idx,
+                    sort,
+                    list_scroll,
+                    &compare_marks,
+                    pal,
+                    cx,
+                ),
+                ViewMode::Grid => self.render_grid_view(
+                    side,
+                    &entries,
+                    &selection,
+                    grid_size,
+                    grid_scroll,
+                    pal,
+                    cx,
+                ),
+                ViewMode::PhotoWall => self.render_photo_wall(
+                    side,
+                    pane_content_w,
+                    &entries,
+                    &selection,
+                    grid_scroll,
+                    pal,
+                    cx,
+                ),
+            }
+        };
+
+        let show_filter_strip = loc != Location::Home;
+        let in_bin = loc == Location::RecycleBin;
+
+        div()
+            .id(("pane", if side == PaneSide::Left { 0usize } else { 1 }))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(pal.surface)
+            .flex()
+            .flex_col()
+            .when(is_dual, |d| {
+                d.border_t_2().border_color(if is_active_pane { pal.accent } else { pal.line })
+            })
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.active_tab_mut().active_side = side;
+                cx.notify();
+            }))
+            .on_drop::<ExternalPaths>(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.active_tab_mut().active_side = side;
+                let dest = match side {
+                    PaneSide::Right => this.active_tab_ref().right.as_ref().and_then(|r| r.location.as_path().cloned()),
+                    PaneSide::Left => this.active_tab_ref().left.location.as_path().cloned(),
+                };
+                if let Some(dest_dir) = dest {
+                    this.begin_transfer(TransferOp::Copy, paths.paths().to_vec(), dest_dir, cx);
+                }
+            }))
+            .when(show_filter_strip, |d| {
+                d.child(
+                    div()
+                        .h(scaled_px(32.0))
+                        .px(scaled_px(10.0))
+                        .border_b_1()
+                        .border_color(pal.line)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(scaled_px(6.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(4.0))
+                                .child(toolbar_chip(("flt-all", if side == PaneSide::Left { 0usize } else { 1 }), "全部", cur_cat.is_none(), pal).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.active_tab_mut().active_side = side;
+                                        this.active_pane_mut().filter.category = None;
+                                        this.active_pane_mut().recompute_visible();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .children(
+                                    [
+                                        (FileCategory::Image, "图片"),
+                                        (FileCategory::Video, "视频"),
+                                        (FileCategory::Audio, "音频"),
+                                        (FileCategory::Document, "文档"),
+                                        (FileCategory::Code, "代码"),
+                                        (FileCategory::Archive, "压缩包"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(ci, (cat, lbl))| {
+                                        let id_n = ci + if side == PaneSide::Left { 0 } else { 100 };
+                                        toolbar_chip(("flt-cat", id_n), lbl, cur_cat == Some(cat), pal).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.active_tab_mut().active_side = side;
+                                                let p = this.active_pane_mut();
+                                                p.filter.category = if p.filter.category == Some(cat) { None } else { Some(cat) };
+                                                p.recompute_visible();
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                )
+                                .when(
+                                    view_mode == ViewMode::PhotoWall
+                                        || cur_cat == Some(FileCategory::Image)
+                                        || cur_cat == Some(FileCategory::Video),
+                                    |x| {
+                                        x.child(hairline_v(pal)).children(
+                                            [
+                                                AspectFilter::All,
+                                                AspectFilter::Landscape,
+                                                AspectFilter::Portrait,
+                                                AspectFilter::Square,
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(ai, af)| {
+                                                let id_n = ai + if side == PaneSide::Left { 0 } else { 100 };
+                                                toolbar_chip(("flt-asp", id_n), af.label_zh(), cur_aspect == af, pal)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.active_tab_mut().active_side = side;
+                                                        let p = this.active_pane_mut();
+                                                        p.filter.aspect = af;
+                                                        p.recompute_visible();
+                                                        cx.notify();
+                                                    }))
+                                            }),
+                                        )
+                                    },
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(6.0))
+                                .flex_shrink_0()
+                                .when(in_bin, |x| {
+                                    x.child(
+                                        action_button("bin-empty", "清空回收站", ButtonTone::Danger, entries.is_empty(), pal)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dialog = Some(DialogKind::ConfirmEmptyRecycleBin);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(compare_active, |x| {
+                                    x.child(
+                                        toolbar_chip(("cmp-diff", if side == PaneSide::Left { 0usize } else { 1 }), "仅看差异", compare_only_diffs, pal)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.active_tab_mut().active_side = side;
+                                                let p = this.active_pane_mut();
+                                                p.compare_only_diffs = !p.compare_only_diffs;
+                                                p.recompute_visible();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(is_dual && !loc.as_path().is_none(), |x| {
+                                    let sel_n = selection.len();
+                                    let btn_lbl = if side == PaneSide::Left { "复制到右侧 →" } else { "← 复制到左侧" };
+                                    x.when(sel_n > 0, |b| {
+                                        b.child(
+                                            toolbar_chip(("xfer-other", if side == PaneSide::Left { 0usize } else { 1 }), btn_lbl, false, pal)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let other_dest = match side {
+                                                        PaneSide::Left => this.active_tab_ref().right.as_ref().and_then(|r| r.location.as_path().cloned()),
+                                                        PaneSide::Right => this.active_tab_ref().left.location.as_path().cloned(),
+                                                    };
+                                                    let srcs: Vec<PathBuf> = match side {
+                                                        PaneSide::Left => this.active_tab_ref().left.selected_entries().into_iter().map(|e| e.path).collect(),
+                                                        PaneSide::Right => this.active_tab_ref().right.as_ref().map(|r| r.selected_entries().into_iter().map(|e| e.path).collect()).unwrap_or_default(),
+                                                    };
+                                                    if let Some(d) = other_dest {
+                                                        this.begin_transfer(TransferOp::Copy, srcs, d, cx);
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                }),
+                        ),
+                )
+            })
+            .child(div().flex_1().min_h_0().w_full().child(body_el))
+            .into_any_element()
+    }
+
+    fn render_home_content(&self, pal: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let favs = self.services.settings.favorites.clone();
+        let drives = self.services.drives.clone();
+        let hover = pal.wash;
+
+        div()
+            .id("home-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p(scaled_px(20.0))
+            .flex()
+            .flex_col()
+            .gap(scaled_px(18.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(scaled_px(3.0))
+                            .child(
+                                div()
+                                    .text_size(scaled_px(20.0))
+                                    .font_weight(FW_SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child("Lumen 文件空间"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(scaled_px(12.0))
+                                    .text_color(pal.text_subtle)
+                                    .child("Ctrl+K 全盘秒搜（支持拼音首字母） · 空格快速预览 · Ctrl+\\ 双窗格 · Ctrl+Shift+P 命令面板"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(8.0))
+                    .child(
+                        div()
+                            .text_size(scaled_px(13.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text_muted)
+                            .child("常用位置"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(scaled_px(10.0))
+                            .children(favs.into_iter().enumerate().map(|(i, fav)| {
+                                let p = fav.path.clone();
+                                div()
+                                    .id(("hm-fav", i))
+                                    .w(scaled_px(172.0))
+                                    .p(scaled_px(12.0))
+                                    .rounded(scaled_px(8.0))
+                                    .bg(pal.input_bg)
+                                    .border_1()
+                                    .border_color(pal.line)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate_active(Location::Path(p.clone()), true, cx);
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(scaled_px(10.0))
+                                    .child(div().text_size(scaled_px(18.0)).child("📁"))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().truncate().text_size(scaled_px(13.0)).font_weight(FW_MEDIUM).text_color(pal.text).child(fav.name))
+                                            .child(div().truncate().text_size(scaled_px(11.0)).text_color(pal.text_subtle).child(fav.path.to_string_lossy().into_owned())),
+                                    )
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(8.0))
+                    .child(
+                        div()
+                            .text_size(scaled_px(13.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text_muted)
+                            .child("本地与网络驱动器"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(scaled_px(10.0))
+                            .children(drives.into_iter().enumerate().map(|(i, d)| {
+                                let root = d.root.clone();
+                                let ratio = if d.total_bytes > 0 {
+                                    (d.used_bytes() as f32 / d.total_bytes as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                div()
+                                    .id(("hm-drv", i))
+                                    .w(scaled_px(250.0))
+                                    .p(scaled_px(12.0))
+                                    .rounded(scaled_px(8.0))
+                                    .bg(pal.input_bg)
+                                    .border_1()
+                                    .border_color(pal.line)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate_active(Location::Path(root.clone()), true, cx);
+                                    }))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(scaled_px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(scaled_px(8.0))
+                                            .child(div().truncate().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child(d.display_name()))
+                                            .when(!d.fs_name.is_empty(), |b| {
+                                                b.child(
+                                                    div()
+                                                        .text_size(scaled_px(10.0))
+                                                        .px(scaled_px(5.0))
+                                                        .py(scaled_px(1.0))
+                                                        .rounded(scaled_px(4.0))
+                                                        .bg(pal.wash)
+                                                        .text_color(pal.text_subtle)
+                                                        .child(d.fs_name),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(gpui::px(5.0))
+                                            .rounded_full()
+                                            .bg(pal.wash_strong)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(ratio))
+                                                    .bg(if ratio > 0.9 { pal.danger } else { pal.accent }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(scaled_px(11.0))
+                                            .text_color(pal.text_muted)
+                                            .child(format!(
+                                                "可用 {} · 共 {}（已用 {:.0}%）",
+                                                format_size(d.free_bytes),
+                                                format_size(d.total_bytes),
+                                                ratio * 100.0
+                                            )),
+                                    )
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_details_list(
+        &self,
+        side: PaneSide,
+        pane_content_w: f32,
+        entries: &[Entry],
+        selection: &HashSet<PathBuf>,
+        cursor_idx: Option<usize>,
+        sort: lumen_core::SortSpec,
+        scroll: gpui::UniformListScrollHandle,
+        compare_marks: &Option<std::collections::HashMap<String, DiffKind>>,
+        pal: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut cols = self.services.settings.columns.clone();
+        if pane_content_w < 580.0 {
+            cols.show_media = false;
+            cols.show_kind = false;
+        }
+        if pane_content_w < 430.0 {
+            cols.show_modified = false;
+        }
+        let row_h = scaled_px(self.services.settings.density.row_height());
+        let sort_arrow = |k: SortKey| -> &'static str {
+            if sort.key == k {
+                match sort.dir {
+                    SortDir::Asc => " ↑",
+                    SortDir::Desc => " ↓",
+                }
+            } else {
+                ""
+            }
+        };
+
+        let header = div()
+            .h(scaled_px(28.0))
+            .w_full()
+            .px(scaled_px(10.0))
+            .bg(pal.sidebar)
+            .border_b_1()
+            .border_color(pal.line)
+            .flex()
+            .items_center()
+            .gap(scaled_px(8.0))
+            .text_size(scaled_px(12.0))
+            .font_weight(FW_MEDIUM)
+            .text_color(pal.text_subtle)
+            .child(
+                div()
+                    .id(("col-name", if side == PaneSide::Left { 0usize } else { 1 }))
+                    .flex_1()
+                    .min_w(scaled_px(100.0))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(pal.text))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_tab_mut().active_side = side;
+                        this.toggle_sort_column(SortKey::Name, cx);
+                    }))
+                    .child(format!("名称{}", sort_arrow(SortKey::Name))),
+            )
+            .when(cols.show_modified, |d| {
+                d.child(
+                    div()
+                        .id(("col-mod", if side == PaneSide::Left { 0usize } else { 1 }))
+                        .w(scaled_px(cols.modified_width))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(pal.text))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_tab_mut().active_side = side;
+                            this.toggle_sort_column(SortKey::Modified, cx);
+                        }))
+                        .child(format!("修改时间{}", sort_arrow(SortKey::Modified))),
+                )
+            })
+            .when(cols.show_kind, |d| {
+                d.child(
+                    div()
+                        .id(("col-kind", if side == PaneSide::Left { 0usize } else { 1 }))
+                        .w(scaled_px(cols.kind_width))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(pal.text))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_tab_mut().active_side = side;
+                            this.toggle_sort_column(SortKey::Kind, cx);
+                        }))
+                        .child(format!("类型{}", sort_arrow(SortKey::Kind))),
+                )
+            })
+            .when(cols.show_media, |d| {
+                d.child(
+                    div()
+                        .id(("col-med", if side == PaneSide::Left { 0usize } else { 1 }))
+                        .w(scaled_px(cols.media_width))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(pal.text))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_tab_mut().active_side = side;
+                            this.toggle_sort_column(SortKey::Resolution, cx);
+                        }))
+                        .child(format!("媒体参数{}", sort_arrow(SortKey::Resolution))),
+                )
+            })
+            .when(cols.show_size, |d| {
+                d.child(
+                    div()
+                        .id(("col-sz", if side == PaneSide::Left { 0usize } else { 1 }))
+                        .w(scaled_px(cols.size_width))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(pal.text))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_tab_mut().active_side = side;
+                            this.toggle_sort_column(SortKey::Size, cx);
+                        }))
+                        .child(format!("大小{}", sort_arrow(SortKey::Size))),
+                )
+            });
+
+        let entries_arc = Arc::new(entries.to_vec());
+        let selection_arc = Arc::new(selection.clone());
+        let compare_arc = Arc::new(compare_marks.clone());
+        let pal_copy = *pal;
+        let cols_copy = cols.clone();
+        let rename_target = self.inline_rename_target.clone();
+        let rename_field = self.inline_rename_field.clone();
+        let item_count = entries_arc.len();
+        let ent_handle = cx.entity().clone();
+
+        let list_el = uniform_list(
+            ("details-ul", if side == PaneSide::Left { 0usize } else { 1 }),
+            item_count,
+            move |range, _window, _cx| {
+                range
+                    .map(|idx| {
+                        let e = &entries_arc[idx];
+                        let selected = selection_arc.contains(&e.path);
+                        let is_cursor = cursor_idx == Some(idx);
+                        let is_renaming = rename_target.as_ref() == Some(&e.path);
+                        let diff = compare_arc
+                            .as_ref()
+                            .as_ref()
+                            .and_then(|m| m.get(&e.name.to_lowercase()).copied());
+
+                        let row_bg = if selected {
+                            pal_copy.selection
+                        } else if let Some(dk) = diff {
+                            match dk {
+                                DiffKind::LeftOnly => pal_copy.diff_left,
+                                DiffKind::RightOnly => pal_copy.diff_right,
+                                DiffKind::LeftNewer | DiffKind::RightNewer | DiffKind::DifferentSize => {
+                                    pal_copy.diff_changed
+                                }
+                                DiffKind::Identical => pal_copy.surface,
+                            }
+                        } else {
+                            pal_copy.surface
+                        };
+
+                        let media_str = match e.media {
+                            Some(m) if m.width > 0 && m.height > 0 && m.duration_ms > 0 => {
+                                format!("{}×{} · {}", m.width, m.height, format_duration_ms(m.duration_ms))
+                            }
+                            Some(m) if m.width > 0 && m.height > 0 => format!("{}×{}", m.width, m.height),
+                            Some(m) if m.duration_ms > 0 => format_duration_ms(m.duration_ms),
+                            _ => String::new(),
+                        };
+
+                        let size_str = if e.is_dir() {
+                            e.computed_dir_size.map(format_size).unwrap_or_else(|| "—".to_owned())
+                        } else {
+                            format_size(e.size)
+                        };
+
+                        let e_click = e.clone();
+                        let e_rclick = e.clone();
+                        let ent_l = ent_handle.clone();
+                        let ent_r = ent_handle.clone();
+
+                        div()
+                            .id(("row", idx))
+                            .h(row_h)
+                            .w_full()
+                            .px(scaled_px(10.0))
+                            .bg(row_bg)
+                            .border_1()
+                            .border_color(if is_cursor {
+                                pal_copy.selection_border
+                            } else {
+                                row_bg
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(scaled_px(8.0))
+                            .text_size(scaled_px(13.0))
+                            .hover(|s| s.bg(pal_copy.wash))
+                            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                                cx.stop_propagation();
+                                ent_l.update(cx, |this, cx| {
+                                    this.context_menu = None;
+                                    this.active_tab_mut().active_side = side;
+                                    if ev.click_count >= 2 {
+                                        this.open_entry(&e_click, cx);
+                                    } else {
+                                        if ev.modifiers.shift {
+                                            this.active_pane_mut().range_select(idx);
+                                        } else if ev.modifiers.control {
+                                            this.active_pane_mut().toggle_select(idx);
+                                        } else {
+                                            this.active_pane_mut().select_single(idx);
+                                        }
+                                        this.focus_handle.focus(window, cx);
+                                        this.update_preview_for_selection(cx);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
+                                cx.stop_propagation();
+                                let pos = ev.position;
+                                ent_r.update(cx, |this, cx| {
+                                    this.active_tab_mut().active_side = side;
+                                    if !this.active_pane().selection.contains(&e_rclick.path) {
+                                        this.active_pane_mut().select_single(idx);
+                                    }
+                                    let sel = this.active_pane().selected_entries();
+                                    let dir_path = this.active_pane().location.as_path().cloned();
+                                    let is_recycle_bin =
+                                        matches!(this.active_pane().location, Location::RecycleBin);
+                                    this.context_menu = Some(ContextMenuState {
+                                        x: pos.x.into(),
+                                        y: pos.y.into(),
+                                        target_entries: sel,
+                                        dir_path,
+                                        is_recycle_bin,
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(scaled_px(100.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(scaled_px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(scaled_px(14.0))
+                                            .text_color(pal_copy.category_color(e.category))
+                                            .child(pal_copy.category_glyph(e.category)),
+                                    )
+                                    .child(if is_renaming {
+                                        div().flex_1().min_w_0().child(rename_field.clone()).into_any_element()
+                                    } else {
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_color(if e.is_hidden() {
+                                                pal_copy.text_muted
+                                            } else {
+                                                pal_copy.text
+                                            })
+                                            .child(e.name.to_string())
+                                            .into_any_element()
+                                    }),
+                            )
+                            .when_some(diff.filter(|&d| d != DiffKind::Identical), |b, dk| {
+                                b.child(
+                                    div()
+                                        .px(scaled_px(6.0))
+                                        .py(scaled_px(1.0))
+                                        .rounded(scaled_px(4.0))
+                                        .bg(pal_copy.wash)
+                                        .text_size(scaled_px(10.0))
+                                        .text_color(pal_copy.text_muted)
+                                        .whitespace_nowrap()
+                                        .child(dk.label_zh()),
+                                )
+                            })
+                            .when(cols_copy.show_modified, |b| {
+                                b.child(
+                                    div()
+                                        .w(scaled_px(cols_copy.modified_width))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .text_size(scaled_px(12.0))
+                                        .text_color(pal_copy.text_muted)
+                                        .child(format_timestamp_ms(e.modified_ms)),
+                                )
+                            })
+                            .when(cols_copy.show_kind, |b| {
+                                b.child(
+                                    div()
+                                        .w(scaled_px(cols_copy.kind_width))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .text_size(scaled_px(12.0))
+                                        .text_color(pal_copy.text_subtle)
+                                        .child(e.category.label_zh()),
+                                )
+                            })
+                            .when(cols_copy.show_media, |b| {
+                                b.child(
+                                    div()
+                                        .w(scaled_px(cols_copy.media_width))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .text_size(scaled_px(12.0))
+                                        .text_color(pal_copy.text_muted)
+                                        .child(media_str),
+                                )
+                            })
+                            .when(cols_copy.show_size, |b| {
+                                b.child(
+                                    div()
+                                        .w(scaled_px(cols_copy.size_width))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .text_size(scaled_px(12.0))
+                                        .text_color(pal_copy.text_muted)
+                                        .child(size_str),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .collect()
+            },
+        )
+        .track_scroll(&scroll)
+        .size_full();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.active_tab_mut().active_side = side;
+                        let dir_path = this.active_pane().location.as_path().cloned();
+                        let is_recycle_bin = matches!(this.active_pane().location, Location::RecycleBin);
+                        this.context_menu = Some(ContextMenuState {
+                            x: ev.position.x.into(),
+                            y: ev.position.y.into(),
+                            target_entries: Vec::new(),
+                            dir_path,
+                            is_recycle_bin,
+                        });
+                        cx.notify();
+                    }))
+                    .child(list_el),
+            )
+            .into_any_element()
+    }
+
+    fn render_grid_view(
+        &self,
+        side: PaneSide,
+        entries: &[Entry],
+        selection: &HashSet<PathBuf>,
+        tile_sz: f32,
+        scroll: gpui::ScrollHandle,
+        pal: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(("grid-scroll", if side == PaneSide::Left { 0usize } else { 1 }))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+                if ev.modifiers.control {
+                    let dy: f32 = ev.delta.pixel_delta(px(24.0)).y.into();
+                    if dy.abs() > 0.1 {
+                        this.active_tab_mut().active_side = side;
+                        let step = if dy > 0.0 { 12.0 } else { -12.0 };
+                        let pane = this.active_pane_mut();
+                        pane.grid_size = (pane.grid_size + step).clamp(96.0, 220.0);
+                        cx.notify();
+                    }
+                }
+            }))
+            .p(scaled_px(12.0))
+            .flex()
+            .flex_wrap()
+            .content_start()
+            .gap(scaled_px(10.0))
+            .children(entries.iter().take(400).enumerate().map(|(idx, e)| {
+                let selected = selection.contains(&e.path);
+                let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
+                let e_click = e.clone();
+                let hover = pal.wash;
+
+                div()
+                    .id(("gtile", idx))
+                    .w(scaled_px(tile_sz))
+                    .p(scaled_px(8.0))
+                    .rounded(scaled_px(8.0))
+                    .bg(if selected { pal.selection } else { pal.surface })
+                    .border_1()
+                    .border_color(if selected { pal.selection_border } else { pal.line })
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(scaled_px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        this.active_tab_mut().active_side = side;
+                        if ev.click_count >= 2 {
+                            this.open_entry(&e_click, cx);
+                        } else {
+                            if ev.modifiers.shift {
+                                this.active_pane_mut().range_select(idx);
+                            } else if ev.modifiers.control {
+                                this.active_pane_mut().toggle_select(idx);
+                            } else {
+                                this.active_pane_mut().select_single(idx);
+                            }
+                            this.focus_handle.focus(window, cx);
+                            this.update_preview_for_selection(cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(scaled_px(tile_sz - 16.0))
+                            .h(scaled_px((tile_sz - 16.0) * 0.78))
+                            .rounded(scaled_px(6.0))
+                            .bg(pal.input_bg)
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if let Some(ri) = thumb {
+                                img(gpui::ImageSource::Render(ri))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(scaled_px(26.0))
+                                    .text_color(pal.category_color(e.category))
+                                    .child(pal.category_glyph(e.category))
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(scaled_px(12.0))
+                            .text_color(pal.text)
+                            .truncate()
+                            .child(e.name.to_string()),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    fn render_photo_wall(
+        &self,
+        side: PaneSide,
+        pane_content_w: f32,
+        entries: &[Entry],
+        selection: &HashSet<PathBuf>,
+        scroll: gpui::ScrollHandle,
+        pal: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let media_items: Vec<(usize, &Entry)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_dir() && matches!(e.category, FileCategory::Image | FileCategory::Video))
+            .take(360)
+            .collect();
+        let other_items: Vec<(usize, &Entry)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_dir() || !matches!(e.category, FileCategory::Image | FileCategory::Video))
+            .take(120)
+            .collect();
+
+        let aspects: Vec<f32> = media_items
+            .iter()
+            .map(|(_, e)| {
+                e.media
+                    .and_then(|m| m.aspect_ratio())
+                    .unwrap_or(1.333)
+            })
+            .collect();
+
+        let target_w = (pane_content_w - 28.0).max(260.0);
+        let rows = justify_photo_rows(&aspects, target_w, 176.0, 8.0);
+        let hover = pal.wash;
+
+        div()
+            .id(("wall-scroll", if side == PaneSide::Left { 0usize } else { 1 }))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .p(scaled_px(12.0))
+            .flex()
+            .flex_col()
+            .gap(scaled_px(8.0))
+            .when(!other_items.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(scaled_px(6.0))
+                        .pb(scaled_px(6.0))
+                        .children(other_items.into_iter().map(|(orig_idx, e)| {
+                            let selected = selection.contains(&e.path);
+                            let e_click = e.clone();
+                            div()
+                                .id(("wall-o", orig_idx))
+                                .h(scaled_px(30.0))
+                                .px(scaled_px(10.0))
+                                .rounded(scaled_px(6.0))
+                                .bg(if selected { pal.selection } else { pal.input_bg })
+                                .border_1()
+                                .border_color(if selected { pal.selection_border } else { pal.line })
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.active_tab_mut().active_side = side;
+                                    if ev.click_count >= 2 {
+                                        this.open_entry(&e_click, cx);
+                                    } else {
+                                        this.active_pane_mut().select_single(orig_idx);
+                                        this.focus_handle.focus(window, cx);
+                                        this.update_preview_for_selection(cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(div().text_size(scaled_px(12.0)).text_color(pal.category_color(e.category)).child(pal.category_glyph(e.category)))
+                                .child(div().text_size(scaled_px(12.0)).text_color(pal.text).whitespace_nowrap().child(e.name.to_string()))
+                        })),
+                )
+            })
+            .children(rows.into_iter().map(|row| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(gpui::px(8.0))
+                    .children((row.start..row.end).enumerate().map(|(k, mi)| {
+                        let (orig_idx, e) = media_items[mi];
+                        let w_px = row.item_widths[k];
+                        let selected = selection.contains(&e.path);
+                        let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
+                        let dur = e.media.map(|m| m.duration_ms).filter(|&d| d > 0);
+                        let e_click = e.clone();
+
+                        div()
+                            .id(("wall-m", orig_idx))
+                            .relative()
+                            .w(gpui::px(w_px))
+                            .h(gpui::px(row.height))
+                            .rounded(scaled_px(6.0))
+                            .overflow_hidden()
+                            .bg(pal.input_bg)
+                            .border_2()
+                            .border_color(if selected { pal.accent } else { pal.line })
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.active_tab_mut().active_side = side;
+                                if ev.click_count >= 2 {
+                                    this.open_entry(&e_click, cx);
+                                } else {
+                                    if ev.modifiers.shift {
+                                        this.active_pane_mut().range_select(orig_idx);
+                                    } else if ev.modifiers.control {
+                                        this.active_pane_mut().toggle_select(orig_idx);
+                                    } else {
+                                        this.active_pane_mut().select_single(orig_idx);
+                                    }
+                                    this.focus_handle.focus(window, cx);
+                                    this.update_preview_for_selection(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(if let Some(ri) = thumb {
+                                img(gpui::ImageSource::Render(ri))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(scaled_px(22.0))
+                                    .text_color(pal.category_color(e.category))
+                                    .child(pal.category_glyph(e.category))
+                                    .into_any_element()
+                            })
+                            .when_some(dur, |b, dms| {
+                                b.child(
+                                    div()
+                                        .absolute()
+                                        .right(gpui::px(6.0))
+                                        .bottom(gpui::px(6.0))
+                                        .px(gpui::px(6.0))
+                                        .py(gpui::px(2.0))
+                                        .rounded(gpui::px(4.0))
+                                        .bg(pal.veil)
+                                        .text_size(gpui::px(11.0))
+                                        .text_color(pal.on_accent)
+                                        .child(format_duration_ms(dms)),
+                                )
+                            })
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    fn render_context_menu(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        pal: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?.clone();
+        let has_sel = !menu.target_entries.is_empty();
+        let single = (menu.target_entries.len() == 1).then(|| menu.target_entries[0].clone());
+        let hover = pal.wash;
+
+        let row = |id: &'static str, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .h(scaled_px(28.0))
+                .px(scaled_px(10.0))
+                .rounded(scaled_px(5.0))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .text_size(scaled_px(12.0))
+                .text_color(if danger { pal.danger } else { pal.text })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(label)
+        };
+
+        let mut items: Vec<AnyElement> = Vec::new();
+        if menu.is_recycle_bin && has_sel {
+            let sel = menu.target_entries.clone();
+            items.push(
+                row("cm-restore", "还原到原位置", false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        for it in &sel {
+                            if let Some(orig) = &it.display_name {
+                                let _ = restore_bin_item(&it.path.to_string_lossy(), orig);
+                            }
+                        }
+                        let idx = this.active_tab;
+                        let side = this.active_tab_ref().active_side;
+                        this.reload_pane(idx, side, cx);
+                        this.push_toast("已还原选中项", cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-perm", "永久删除", true)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::DeletePermanent, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        } else if has_sel {
+            if let Some(ref s) = single {
+                let s_open = s.clone();
+                items.push(
+                    row("cm-open", "打开", false)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.open_entry(&s_open, cx);
+                        }))
+                        .into_any_element(),
+                );
+                if s.is_dir() {
+                    let p_new = s.path.clone();
+                    items.push(
+                        row("cm-newtab", "在新标签页中打开", false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                let id = this.services.alloc_id();
+                                this.tabs.push(TabState {
+                                    id,
+                                    pinned: false,
+                                    custom_title: None,
+                                    left: PaneState::new(Location::Path(p_new.clone()), &this.services.settings),
+                                    right: None,
+                                    active_side: PaneSide::Left,
+                                    compare_active: false,
+                                });
+                                this.active_tab = this.tabs.len() - 1;
+                                let idx = this.active_tab;
+                                this.reload_pane(idx, PaneSide::Left, cx);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                    let p_fav = s.path.clone();
+                    let name_fav = s.name.to_string();
+                    items.push(
+                        row("cm-fav", "固定到收藏夹", false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                if !this.services.settings.favorites.iter().any(|f| f.path == p_fav) {
+                                    this.services.settings.favorites.push(FavoriteItem {
+                                        name: name_fav.clone(),
+                                        path: p_fav.clone(),
+                                    });
+                                    let _ = this.services.settings.save();
+                                    this.push_toast(format!("已收藏：{name_fav}"), cx);
+                                }
+                            }))
+                            .into_any_element(),
+                    );
+                } else {
+                    let p_ow = s.path.clone();
+                    items.push(
+                        row("cm-ow", "打开方式…", false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                let _ = open_with_dialog(&p_ow);
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    );
+                }
+            }
+            items.push(hairline_h(pal).into_any_element());
+            items.push(
+                row("cm-copy", "复制 (Ctrl+C)", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::Copy, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-cut", "剪切 (Ctrl+X)", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::Cut, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            let sel_paths: Vec<PathBuf> = menu.target_entries.iter().map(|e| e.path.clone()).collect();
+            items.push(
+                row("cm-shelf", "加入暂存架", false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        for p in &sel_paths {
+                            if !this.services.shelf.contains(p) {
+                                this.services.shelf.push(p.clone());
+                            }
+                        }
+                        this.shelf_open = true;
+                        this.push_toast("已加入暂存架", cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-cpath", "复制完整路径", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::CopyPath, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-ren", if menu.target_entries.len() > 1 { "批量重命名 (F2)" } else { "重命名 (F2)" }, false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::Rename, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-zip", "压缩为 ZIP", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::CompressZip, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            if single.as_ref().is_some_and(|s| s.category == FileCategory::Archive) {
+                items.push(
+                    row("cm-unzip", "解压到同名文件夹", false)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.execute_command(CommandId::ExtractHere, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            items.push(hairline_h(pal).into_any_element());
+            items.push(
+                row("cm-prop", "属性与校验 (Alt+Enter)", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::Properties, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            let native_paths: Vec<PathBuf> = menu.target_entries.iter().map(|e| e.path.clone()).collect();
+            let sx = menu.x as i32;
+            let sy = menu.y as i32;
+            items.push(
+                row("cm-win", "Windows 原生菜单…", false)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        let hwnd = window_hwnd(window);
+                        let _ = show_native_context_menu(hwnd, native_paths.clone(), sx + 160, sy + 90, false);
+                        let idx = this.active_tab;
+                        let side = this.active_tab_ref().active_side;
+                        this.reload_pane(idx, side, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(hairline_h(pal).into_any_element());
+            items.push(
+                row("cm-del", "移至回收站 (Delete)", true)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::DeleteToBin, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        } else if menu.dir_path.is_some() {
+            items.push(
+                row("cm-newdir", "新建文件夹 (Ctrl+Shift+N)", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::NewFolder, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-newtxt", "新建文本文档", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::NewTextFile, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-paste", "粘贴 (Ctrl+V)", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::Paste, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-term", "在此处打开终端 (Alt+T)", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::OpenInTerminal, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+            items.push(
+                row("cm-space", "分析此目录空间占用", false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.context_menu = None;
+                        this.execute_command(CommandId::AnalyzeSpace, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        if items.is_empty() {
+            return None;
+        }
+
+        Some(
+            div()
+                .id("ctx-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("ctx-panel")
+                        .absolute()
+                        .left(px(menu.x.clamp(8.0, (viewport_w - 224.0).max(8.0))))
+                        .top(px(menu.y.clamp(40.0, (viewport_h - 360.0).max(40.0))))
+                        .w(scaled_px(210.0))
+                        .p(scaled_px(5.0))
+                        .rounded(scaled_px(8.0))
+                        .bg(pal.elevated)
+                        .border_1()
+                        .border_color(pal.line_strong)
+                        .flex()
+                        .flex_col()
+                        .gap(scaled_px(1.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(items),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_tools_dropdown(&self, pal: &ThemePalette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.tools_menu_open {
+            return None;
+        }
+        let hover = pal.wash;
+        let items: [(CommandId, &'static str); 7] = [
+            (CommandId::BatchRename, "批量重命名 (Ctrl+R)"),
+            (CommandId::AnalyzeSpace, "磁盘空间分析"),
+            (CommandId::FindDuplicates, "重复文件与空文件夹"),
+            (CommandId::ToggleShelf, "文件暂存架 (Alt+S)"),
+            (CommandId::ToggleComparePanes, "双栏目录对比 (Alt+C)"),
+            (CommandId::SaveWorkspace, "保存当前工作区"),
+            (CommandId::OpenInTerminal, "打开终端 (Alt+T)"),
+        ];
+        Some(
+            div()
+                .id("tools-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.tools_menu_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("tools-menu")
+                        .absolute()
+                        .right(scaled_px(44.0))
+                        .top(scaled_px(82.0))
+                        .w(scaled_px(210.0))
+                        .p(scaled_px(5.0))
+                        .rounded(scaled_px(8.0))
+                        .bg(pal.elevated)
+                        .border_1()
+                        .border_color(pal.line_strong)
+                        .flex()
+                        .flex_col()
+                        .gap(scaled_px(2.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(items.into_iter().enumerate().map(|(i, (cid, lbl))| {
+                            div()
+                                .id(("tm", i))
+                                .h(scaled_px(28.0))
+                                .px(scaled_px(10.0))
+                                .rounded(scaled_px(5.0))
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .text_size(scaled_px(12.0))
+                                .text_color(pal.text)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.tools_menu_open = false;
+                                    this.execute_command(cid, window, cx);
+                                }))
+                                .child(lbl)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_status_bar(&self, pal: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let pane = self.active_pane();
+        let total = pane.visible_entries.len();
+        let sel = pane.selected_entries();
+        let sel_bytes: u64 = sel.iter().filter(|e| !e.is_dir()).map(|e| e.size).sum();
+        let idx_stats = self.services.index.stats();
+        let active_job = self.services.jobs.iter().rev().find(|j| !j.finished);
+        let undo_lbl = self.services.undo.peek_undo_label();
+
+        div()
+            .h(scaled_px(26.0))
+            .w_full()
+            .px(scaled_px(12.0))
+            .bg(pal.frame)
+            .border_t_1()
+            .border_color(pal.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(scaled_px(12.0))
+            .text_size(scaled_px(11.0))
+            .text_color(pal.text_muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(12.0))
+                    .child(div().whitespace_nowrap().child(format!("共 {total} 项")))
+                    .when(!sel.is_empty(), |d| {
+                        d.child(div().whitespace_nowrap().child(format!(
+                            "已选 {} 项{}",
+                            sel.len(),
+                            if sel_bytes > 0 {
+                                format!(" ({})", format_size(sel_bytes))
+                            } else {
+                                String::new()
+                            }
+                        )))
+                    })
+                    .child(
+                        div()
+                            .id("sb-dirsize")
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(pal.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compute_selected_dir_sizes(cx);
+                            }))
+                            .child("计算目录大小"),
+                    )
+                    .when_some(undo_lbl, |d, lbl| {
+                        d.child(
+                            div()
+                                .id("sb-undo")
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(pal.accent))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.execute_command(CommandId::Undo, window, cx);
+                                }))
+                                .child(lbl),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(12.0))
+                    .when_some(active_job, |d, j| {
+                        let done = j.ctrl.done_bytes.load(Ordering::Relaxed);
+                        let pct = if j.total_bytes > 0 {
+                            ((done as f64 / j.total_bytes as f64) * 100.0).min(100.0)
+                        } else {
+                            0.0
+                        };
+                        d.child(
+                            div()
+                                .id("sb-tx")
+                                .px(scaled_px(8.0))
+                                .py(scaled_px(2.0))
+                                .rounded(scaled_px(4.0))
+                                .bg(pal.accent_soft)
+                                .text_color(pal.accent)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dialog = Some(DialogKind::TransferCenter);
+                                    cx.notify();
+                                }))
+                                .child(format!("{} ({pct:.0}%)", j.title)),
+                        )
+                    })
+                    .when(!self.services.jobs.is_empty() && active_job.is_none(), |d| {
+                        d.child(
+                            div()
+                                .id("sb-tx-hist")
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(pal.accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dialog = Some(DialogKind::TransferCenter);
+                                    cx.notify();
+                                }))
+                                .child(format!("传输记录 ({})", self.services.jobs.len())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .child(if idx_stats.indexing {
+                                format!("索引建立中 ({} 项)…", idx_stats.total_items)
+                            } else {
+                                format!("索引 {} 条", idx_stats.total_items)
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl gpui::Render for LumenWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ThemePalette::current();
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let is_max = window.is_maximized();
+        let scale_factor = (self.services.settings.scale_pct as f32) / 100.0;
+        let logical_w = (vp_w / scale_factor).max(760.0);
+        let logical_h = (vp_h / scale_factor).max(500.0);
+        if !self.bounds_save_pending
+            && ((logical_w - self.services.settings.window.width).abs() > 4.0
+                || (logical_h - self.services.settings.window.height).abs() > 4.0
+                || is_max != self.services.settings.window.maximized)
+        {
+            if !is_max {
+                self.services.settings.window.width = logical_w;
+                self.services.settings.window.height = logical_h;
+            }
+            self.services.settings.window.maximized = is_max;
+            self.bounds_save_pending = true;
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let _ = weak.update(cx, |this, _| {
+                    this.bounds_save_pending = false;
+                    let _ = this.services.settings.save();
+                });
+            })
+            .detach();
+        }
+
+        let sidebar_on = self.services.settings.sidebar_visible;
+        let has_right_pane = self.active_tab_ref().right.is_some();
+        let preview_on = self.services.settings.preview_open;
+        let shelf_on = self.shelf_open;
+
+        let sidebar_px = if sidebar_on {
+            self.services.settings.sidebar_width * scale_factor
+        } else {
+            0.0
+        };
+        let preview_px = if preview_on {
+            self.services.settings.preview_width * scale_factor
+        } else {
+            0.0
+        };
+        let shelf_px = if shelf_on { 210.0 * scale_factor } else { 0.0 };
+        let avail_w = (vp_w - sidebar_px - preview_px - shelf_px).max(300.0);
+        let pane_content_w = if has_right_pane { avail_w * 0.5 } else { avail_w };
+
+        let top_tabs = self.render_top_tabs(&pal, window, cx);
+        let toolbar = self.render_toolbar(&pal, window, cx);
+        let sidebar = if sidebar_on {
+            Some(self.render_sidebar(&pal, cx))
+        } else {
+            None
+        };
+        let left_pane = self.render_pane(PaneSide::Left, pane_content_w, &pal, cx);
+        let right_pane = if has_right_pane {
+            Some(self.render_pane(PaneSide::Right, pane_content_w, &pal, cx))
+        } else {
+            None
+        };
+
+        let preview_panel = if preview_on {
+            let pdf_prev = {
+                let ent = cx.entity().clone();
+                Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
+                    ent.update(cx, |this, cx| this.step_pdf_page(-1, cx));
+                }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
+            };
+            let pdf_next = {
+                let ent = cx.entity().clone();
+                Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
+                    ent.update(cx, |this, cx| this.step_pdf_page(1, cx));
+                }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
+            };
+            let open_ext = {
+                let ent = cx.entity().clone();
+                Box::new(move |p: &Path, _w: &mut Window, cx: &mut gpui::App| {
+                    let p = p.to_path_buf();
+                    ent.update(cx, |this, cx| this.open_external_path(&p, cx));
+                }) as Box<dyn Fn(&Path, &mut Window, &mut gpui::App)>
+            };
+            Some(
+                div()
+                    .id("preview-pane-scroll")
+                    .w(scaled_px(self.services.settings.preview_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(pal.sidebar)
+                    .border_l_1()
+                    .border_color(pal.line)
+                    .overflow_y_scroll()
+                    .p(scaled_px(12.0))
+                    .child(render_preview_body(
+                        &self.preview,
+                        &pal,
+                        false,
+                        Some(pdf_prev),
+                        Some(pdf_next),
+                        Some(open_ext),
+                    )),
+            )
+        } else {
+            None
+        };
+
+        let shelf_panel = if shelf_on {
+            let shelf_items = self.services.shelf.clone();
+            let cur_dir = self.active_pane().location.as_path().cloned();
+            Some(
+                div()
+                    .w(scaled_px(210.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(pal.sidebar)
+                    .border_l_1()
+                    .border_color(pal.line)
+                    .p(scaled_px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child(format!("暂存架 ({})", shelf_items.len())))
+                            .child(
+                                icon_btn("shelf-clr", "清空", false, shelf_items.is_empty(), &pal).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.services.shelf.clear();
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("shelf-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(scaled_px(4.0))
+                            .children(shelf_items.iter().enumerate().map(|(i, p)| {
+                                let nm = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                div()
+                                    .id(("sh-i", i))
+                                    .px(scaled_px(6.0))
+                                    .py(scaled_px(4.0))
+                                    .rounded(scaled_px(4.0))
+                                    .bg(pal.input_bg)
+                                    .text_size(scaled_px(12.0))
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(nm)
+                            })),
+                    )
+                    .when_some(cur_dir, |d, dest| {
+                        let d_cp = dest.clone();
+                        let d_mv = dest;
+                        let dis = shelf_items.is_empty();
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(scaled_px(6.0))
+                                .child(
+                                    action_button("sh-cp", "复制到此", ButtonTone::Secondary, dis, &pal)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let list = this.services.shelf.clone();
+                                            this.begin_transfer(TransferOp::Copy, list, d_cp.clone(), cx);
+                                        })),
+                                )
+                                .child(
+                                    action_button("sh-mv", "移动到此", ButtonTone::Primary, dis, &pal)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let list = std::mem::take(&mut this.services.shelf);
+                                            this.begin_transfer(TransferOp::Move, list, d_mv.clone(), cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+        } else {
+            None
+        };
+
+        let status_bar = self.render_status_bar(&pal, cx);
+        let ctx_menu = self.render_context_menu(vp_w, vp_h, &pal, cx);
+        let tools_menu = self.render_tools_dropdown(&pal, cx);
+        let modal = render_active_dialog(self, &pal, window, cx);
+        let toast_el = self.toast.as_ref().map(|t| {
+            div()
+                .absolute()
+                .right(scaled_px(18.0))
+                .bottom(scaled_px(38.0))
+                .px(scaled_px(14.0))
+                .py(scaled_px(8.0))
+                .rounded(scaled_px(8.0))
+                .bg(if t.is_error { pal.danger } else { pal.elevated })
+                .border_1()
+                .border_color(if t.is_error { pal.danger } else { pal.line_strong })
+                .text_size(scaled_px(12.0))
+                .text_color(if t.is_error { pal.on_accent } else { pal.text })
+                .child(t.text.clone())
+        });
+
+        div()
+            .id("lumen-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(pal.surface)
+            .text_color(pal.text)
+            .font_family(UI_FONT)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(top_tabs)
+            .child(toolbar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .when_some(sidebar, |d, s| d.child(s))
+                    .child(left_pane)
+                    .when_some(right_pane, |d, rp| d.child(hairline_v(&pal)).child(rp))
+                    .when_some(preview_panel, |d, pp| d.child(pp))
+                    .when_some(shelf_panel, |d, sp| d.child(sp)),
+            )
+            .child(status_bar)
+            .when_some(tools_menu, |d, tm| d.child(tm))
+            .when_some(ctx_menu, |d, cm| d.child(cm))
+            .when_some(modal, |d, m| d.child(m))
+            .when_some(toast_el, |d, t| d.child(t))
+    }
+}
+
+fn this_dialog_mut(dlg: &mut Option<DialogKind>) -> &mut Option<DialogKind> {
+    dlg
+}
+
+fn window_hwnd(window: &Window) -> isize {
+    if let Ok(handle) = HasWindowHandle::window_handle(window) {
+        if let raw_window_handle::RawWindowHandle::Win32(h) = handle.as_raw() {
+            return h.hwnd.get();
+        }
+    }
+    0
+}
+
+fn expand_env_vars(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    for (k, v) in std::env::vars() {
+        let tok = format!("%{k}%");
+        if out.to_ascii_lowercase().contains(&tok.to_ascii_lowercase()) {
+            // Case-insensitive replace for common %APPDATA%, %USERPROFILE%, %LOCALAPPDATA%
+            let lower_out = out.to_ascii_lowercase();
+            let lower_tok = tok.to_ascii_lowercase();
+            if let Some(pos) = lower_out.find(&lower_tok) {
+                out.replace_range(pos..pos + tok.len(), &v);
+            }
+        }
+    }
+    out
+}
+
+fn parse_saved_location(s: &str) -> Location {
+    if s == "lumen://home" {
+        Location::Home
+    } else if s == "lumen://recycle-bin" {
+        Location::RecycleBin
+    } else if let Some(q) = s.strip_prefix("search://") {
+        Location::GlobalSearch {
+            query: q.to_owned(),
+            scope: None,
+        }
+    } else {
+        let p = PathBuf::from(s);
+        if p.exists() {
+            Location::Path(p)
+        } else {
+            Location::Home
+        }
+    }
+}
+
+fn location_breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
+    match loc {
+        Location::Home => vec![("主页".into(), Location::Home)],
+        Location::RecycleBin => vec![("回收站".into(), Location::RecycleBin)],
+        Location::GlobalSearch { query, .. } => vec![
+            ("主页".into(), Location::Home),
+            (format!("全盘搜索：{query}"), loc.clone()),
+        ],
+        Location::Archive {
+            archive_path,
+            inner_dir,
+        } => {
+            let mut out = vec![("主页".into(), Location::Home)];
+            let name = archive_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "压缩包".into());
+            out.push((
+                name,
+                Location::Archive {
+                    archive_path: archive_path.clone(),
+                    inner_dir: String::new(),
+                },
+            ));
+            let mut acc = String::new();
+            for part in inner_dir.split('/').filter(|s| !s.is_empty()) {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                out.push((
+                    part.to_owned(),
+                    Location::Archive {
+                        archive_path: archive_path.clone(),
+                        inner_dir: acc.clone(),
+                    },
+                ));
+            }
+            out
+        }
+        Location::Path(path) => {
+            let mut out = vec![("主页".into(), Location::Home)];
+            let mut acc = PathBuf::new();
+            for comp in path.components() {
+                acc.push(comp.as_os_str());
+                if matches!(comp, std::path::Component::RootDir) {
+                    if let Some(last) = out.last_mut() {
+                        if matches!(last.1, Location::Path(_)) {
+                            last.1 = Location::Path(acc.clone());
+                            continue;
+                        }
+                    }
+                }
+                let lbl = comp.as_os_str().to_string_lossy().into_owned();
+                let clean = lbl.trim_end_matches('\\');
+                let shown = if clean.is_empty() { lbl.clone() } else { clean.to_owned() };
+                out.push((shown, Location::Path(acc.clone())));
+            }
+            out
+        }
+    }
+}
+
+pub fn open_main_window(initial_paths: Vec<PathBuf>) {
+    let settings = AppSettings::load();
+    let w = settings.window.width.max(780.0);
+    let h = settings.window.height.max(520.0);
+    let app = gpui::Application::with_platform(gpui_platform::current_platform(false));
+    app.run(move |cx| {
+        let bounds = gpui::Bounds::centered(None, size(px(w), px(h)), cx);
+        let win_bounds = if settings.window.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
+        let _ = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(win_bounds),
+                window_decorations: Some(WindowDecorations::Client),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("Lumen")),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(size(px(760.0), px(500.0))),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| LumenWindow::new(initial_paths, settings, window, cx)),
+        );
+    });
+}

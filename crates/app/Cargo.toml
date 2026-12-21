@@ -1,0 +1,45 @@
+[package]
+name = "lumen-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lumen"
+path = "src/main.rs"
+
+[dependencies]
+lumen-core.workspace = true
+lumen-formats.workspace = true
+lumen-platform.workspace = true
+lumen-index.workspace = true
+lumen-ui.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+flume.workspace = true
+futures.workspace = true
+notify.workspace = true
+image.workspace = true
+smallvec.workspace = true
+raw-window-handle.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+gpui_windows.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

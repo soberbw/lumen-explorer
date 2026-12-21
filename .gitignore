@@ -1,0 +1,5 @@
+/target/
+/tools/setup/target/
+/dist/
+*.pdb
+*.log

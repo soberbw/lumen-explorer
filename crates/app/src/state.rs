@@ -1,0 +1,435 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use gpui::{RenderImage, ScrollHandle, UniformListScrollHandle};
+use lumen_core::compare::{CompareReport, DiffKind};
+use lumen_core::entry::categorize_extension;
+use lumen_core::history::{Location, NavHistory};
+use lumen_core::pinyin::NameMatcher;
+use lumen_core::sort::sort_entries;
+use lumen_core::undo::UndoStack;
+use lumen_core::{AspectFilter, Entry, EntryKind, FileCategory, FilterSpec, SortSpec, ViewMode};
+use lumen_formats::archive::ArchiveEntryInfo;
+use lumen_index::GlobalIndex;
+use lumen_platform::drives::DriveInfo;
+use lumen_platform::thumbs::ThumbnailRgba;
+use lumen_platform::transfer::{TransferControl, TransferOp};
+
+use crate::settings::AppSettings;
+
+pub fn rgba_to_render_image(thumb: &ThumbnailRgba) -> Option<Arc<RenderImage>> {
+    let mut raw = (*thumb.rgba).clone();
+    // GPUI on Windows uploads BGRA bytes to DX11 textures.
+    for px in raw.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(thumb.width, thumb.height, raw)?;
+    let frame = image::Frame::new(buf);
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneSide {
+    Left,
+    Right,
+}
+
+#[derive(Default)]
+pub struct BoundedThumbCache {
+    map: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    order: VecDeque<PathBuf>,
+    pub pending: HashSet<PathBuf>,
+}
+
+impl BoundedThumbCache {
+    const MAX_ENTRIES: usize = 420;
+
+    pub fn get(&self, path: &Path) -> Option<&Option<Arc<RenderImage>>> {
+        self.map.get(path)
+    }
+
+    pub fn insert(&mut self, path: PathBuf, img: Option<Arc<RenderImage>>) -> Option<Arc<RenderImage>> {
+        self.pending.remove(&path);
+        if !self.map.contains_key(&path) {
+            self.order.push_back(path.clone());
+        }
+        self.map.insert(path, img);
+        while self.order.len() > Self::MAX_ENTRIES {
+            if let Some(old_key) = self.order.pop_front() {
+                if let Some(Some(evicted)) = self.map.remove(&old_key) {
+                    return Some(evicted);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
+        self.pending.clear();
+        self.order.clear();
+        let mut imgs = Vec::new();
+        for (_, v) in self.map.drain() {
+            if let Some(img) = v {
+                imgs.push(img);
+            }
+        }
+        imgs
+    }
+}
+
+pub struct ActiveTransferJob {
+    pub id: u64,
+    pub title: String,
+    pub op: TransferOp,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub started_at: std::time::Instant,
+    pub ctrl: TransferControl,
+    pub finished: bool,
+}
+
+pub struct PaneState {
+    pub history: NavHistory,
+    pub location: Location,
+    pub raw_entries: Vec<Entry>,
+    pub visible_entries: Vec<Entry>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub selection: HashSet<PathBuf>,
+    pub cursor_idx: Option<usize>,
+    pub anchor_idx: Option<usize>,
+    pub filter: FilterSpec,
+    pub view_mode: ViewMode,
+    pub sort: SortSpec,
+    pub grid_size: f32,
+    pub generation: u64,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub list_scroll: UniformListScrollHandle,
+    pub grid_scroll: ScrollHandle,
+    pub compare_marks: Option<HashMap<String, DiffKind>>,
+    pub compare_only_diffs: bool,
+    pub archive_all: Vec<ArchiveEntryInfo>,
+    pub watcher: Option<(PathBuf, notify::RecommendedWatcher)>,
+}
+
+impl PaneState {
+    pub fn new(initial: Location, settings: &AppSettings) -> Self {
+        let mut sort = SortSpec::default();
+        sort.folders_first = settings.folders_first;
+        Self {
+            history: NavHistory::new(initial.clone()),
+            location: initial,
+            raw_entries: Vec::new(),
+            visible_entries: Vec::new(),
+            loading: false,
+            error: None,
+            selection: HashSet::new(),
+            cursor_idx: None,
+            anchor_idx: None,
+            filter: FilterSpec {
+                show_hidden: settings.show_hidden,
+                show_system: settings.show_system,
+                ..Default::default()
+            },
+            view_mode: ViewMode::Details,
+            sort,
+            grid_size: 132.0,
+            generation: 0,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            list_scroll: UniformListScrollHandle::new(),
+            grid_scroll: ScrollHandle::new(),
+            compare_marks: None,
+            compare_only_diffs: false,
+            archive_all: Vec::new(),
+            watcher: None,
+        }
+    }
+
+    pub fn recompute_visible(&mut self) {
+        let prev_selected = self.selection.clone();
+        let query = self.filter.query.trim();
+        let has_query = !query.is_empty();
+        let mut matcher = has_query.then(|| NameMatcher::new(query));
+
+        let mut filtered: Vec<(u32, Entry)> = self
+            .raw_entries
+            .iter()
+            .filter_map(|e| {
+                if !self.filter.show_hidden && e.is_hidden() {
+                    return None;
+                }
+                if !self.filter.show_system && e.is_system() {
+                    return None;
+                }
+                if let Some(cat) = self.filter.category {
+                    if e.category != cat {
+                        return None;
+                    }
+                }
+                if self.filter.aspect != AspectFilter::All {
+                    let Some(m) = e.media else {
+                        return None;
+                    };
+                    if !m.matches_aspect(self.filter.aspect) {
+                        return None;
+                    }
+                }
+                if self.compare_only_diffs {
+                    if let Some(ref marks) = self.compare_marks {
+                        if marks.get(&e.name.to_lowercase()) == Some(&DiffKind::Identical) {
+                            return None;
+                        }
+                    }
+                }
+                if let Some(ref mut m) = matcher {
+                    let s = m.score(e.shown_name())?;
+                    return Some((s, e.clone()));
+                }
+                Some((1, e.clone()))
+            })
+            .collect();
+
+        if has_query {
+            filtered.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| lumen_core::sort::compare_entries(&a.1, &b.1, self.sort))
+            });
+            self.visible_entries = filtered.into_iter().map(|(_, e)| e).collect();
+        } else {
+            let mut plain: Vec<Entry> = filtered.into_iter().map(|(_, e)| e).collect();
+            sort_entries(&mut plain, self.sort);
+            self.visible_entries = plain;
+        }
+
+        // Preserve valid selection across refreshes/filters
+        let valid_paths: HashSet<&PathBuf> = self.visible_entries.iter().map(|e| &e.path).collect();
+        self.selection.retain(|p| valid_paths.contains(p));
+        if self.selection.is_empty() && !prev_selected.is_empty() {
+            self.cursor_idx = None;
+        }
+        if let Some(cur) = self.cursor_idx {
+            if cur >= self.visible_entries.len() {
+                self.cursor_idx = self.visible_entries.len().checked_sub(1);
+            }
+        }
+    }
+
+    pub fn selected_entries(&self) -> Vec<Entry> {
+        self.visible_entries
+            .iter()
+            .filter(|e| self.selection.contains(&e.path))
+            .cloned()
+            .collect()
+    }
+
+    pub fn focused_entry(&self) -> Option<&Entry> {
+        self.cursor_idx
+            .and_then(|i| self.visible_entries.get(i))
+            .or_else(|| self.visible_entries.iter().find(|e| self.selection.contains(&e.path)))
+    }
+
+    pub fn select_single(&mut self, idx: usize) {
+        self.selection.clear();
+        if let Some(e) = self.visible_entries.get(idx) {
+            self.selection.insert(e.path.clone());
+            self.cursor_idx = Some(idx);
+            self.anchor_idx = Some(idx);
+        }
+    }
+
+    pub fn toggle_select(&mut self, idx: usize) {
+        if let Some(e) = self.visible_entries.get(idx) {
+            if !self.selection.remove(&e.path) {
+                self.selection.insert(e.path.clone());
+            }
+            self.cursor_idx = Some(idx);
+            self.anchor_idx = Some(idx);
+        }
+    }
+
+    pub fn range_select(&mut self, idx: usize) {
+        let anchor = self.anchor_idx.unwrap_or(idx).min(self.visible_entries.len().saturating_sub(1));
+        let lo = anchor.min(idx);
+        let hi = anchor.max(idx).min(self.visible_entries.len().saturating_sub(1));
+        self.selection.clear();
+        for i in lo..=hi {
+            if let Some(e) = self.visible_entries.get(i) {
+                self.selection.insert(e.path.clone());
+            }
+        }
+        self.cursor_idx = Some(idx);
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection.clear();
+        for e in &self.visible_entries {
+            self.selection.insert(e.path.clone());
+        }
+    }
+}
+
+pub struct TabState {
+    pub id: u64,
+    pub pinned: bool,
+    pub custom_title: Option<String>,
+    pub left: PaneState,
+    pub right: Option<PaneState>,
+    pub active_side: PaneSide,
+    pub compare_active: bool,
+}
+
+impl TabState {
+    pub fn title(&self) -> String {
+        if let Some(ref custom) = self.custom_title {
+            return custom.clone();
+        }
+        self.active_pane().location.display_title()
+    }
+
+    pub fn active_pane(&self) -> &PaneState {
+        match self.active_side {
+            PaneSide::Right => self.right.as_ref().unwrap_or(&self.left),
+            PaneSide::Left => &self.left,
+        }
+    }
+
+    pub fn active_pane_mut(&mut self) -> &mut PaneState {
+        match self.active_side {
+            PaneSide::Right if self.right.is_some() => self.right.as_mut().unwrap(),
+            _ => &mut self.left,
+        }
+    }
+
+    pub fn update_compare(&mut self) {
+        if !self.compare_active {
+            self.left.compare_marks = None;
+            if let Some(ref mut r) = self.right {
+                r.compare_marks = None;
+            }
+            return;
+        }
+        if let Some(ref mut r) = self.right {
+            let report: CompareReport =
+                lumen_core::compare::compare_listings(&self.left.raw_entries, &r.raw_entries);
+            self.left.compare_marks = Some(report.left_status);
+            r.compare_marks = Some(report.right_status);
+            self.left.recompute_visible();
+            r.recompute_visible();
+        }
+    }
+}
+
+pub struct SharedServices {
+    pub index: Arc<GlobalIndex>,
+    pub undo: UndoStack,
+    pub settings: AppSettings,
+    pub drives: Vec<DriveInfo>,
+    pub thumbs: BoundedThumbCache,
+    pub dir_sizes: HashMap<PathBuf, u64>,
+    pub dir_size_pending: HashSet<PathBuf>,
+    pub media_pending: HashSet<PathBuf>,
+    pub shelf: Vec<PathBuf>,
+    pub jobs: Vec<ActiveTransferJob>,
+    pub next_id: u64,
+}
+
+impl SharedServices {
+    pub fn new(settings: AppSettings) -> Self {
+        let index = Arc::new(GlobalIndex::new());
+        index.load_or_build_async(None);
+        let drives = lumen_platform::drives::list_drives();
+        Self {
+            index,
+            undo: UndoStack::default(),
+            settings,
+            drives,
+            thumbs: BoundedThumbCache::default(),
+            dir_sizes: HashMap::new(),
+            dir_size_pending: HashSet::new(),
+            media_pending: HashSet::new(),
+            shelf: Vec::new(),
+            jobs: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+}
+
+pub fn build_archive_entries_for_dir(
+    archive_path: &Path,
+    all: &[ArchiveEntryInfo],
+    inner_dir: &str,
+) -> Vec<Entry> {
+    let prefix = if inner_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", inner_dir.trim_matches('/'))
+    };
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    for info in all {
+        let rel = if prefix.is_empty() {
+            info.full_path.as_str()
+        } else if let Some(r) = info.full_path.strip_prefix(&prefix) {
+            r
+        } else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        if let Some((first_seg, _rest)) = rel.split_once('/') {
+            if seen_dirs.insert(first_seg.to_owned()) {
+                out.push(Entry {
+                    name: Arc::from(first_seg),
+                    display_name: None,
+                    ext: Arc::from(""),
+                    path: archive_path.join(if prefix.is_empty() {
+                        first_seg.to_owned()
+                    } else {
+                        format!("{prefix}{first_seg}")
+                    }),
+                    kind: EntryKind::Dir,
+                    category: FileCategory::Folder,
+                    size: 0,
+                    modified_ms: 0,
+                    created_ms: 0,
+                    attrs: 0x10,
+                    media: None,
+                    computed_dir_size: None,
+                });
+            }
+        } else {
+            let ext = lumen_core::entry::split_extension(rel, info.is_dir);
+            let cat = categorize_extension(ext, info.is_dir);
+            out.push(Entry {
+                name: Arc::from(rel),
+                display_name: None,
+                ext: Arc::from(ext),
+                path: archive_path.join(&info.full_path),
+                kind: if info.is_dir {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                },
+                category: cat,
+                size: info.size,
+                modified_ms: 0,
+                created_ms: 0,
+                attrs: if info.is_dir { 0x10 } else { 0 },
+                media: None,
+                computed_dir_size: None,
+            });
+        }
+    }
+
+    out
+}

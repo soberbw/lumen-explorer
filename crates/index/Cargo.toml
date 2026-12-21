@@ -1,0 +1,22 @@
+[package]
+name = "lumen-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-core.workspace = true
+lumen-platform.workspace = true
+anyhow.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+hashbrown.workspace = true
+nucleo.workspace = true
+rayon-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+notify.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
