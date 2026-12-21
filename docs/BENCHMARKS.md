@@ -9,7 +9,7 @@
   ```powershell
   .\target\release\lumen.exe --bench "$env:TEMP\lumen_bench_sandbox" --keep
   ```
-- 对照脚本：使用 [verify_bench.ps1](file:///C:/Users/sober/.gemini/antigravity/brain/da4257cc-01f2-4072-9254-1d2c0026a9ad/scratch/verify_bench.ps1) 在同一批 100,000 文件与 2,000 小文件数据集上运行 `.NET DirectoryInfo.GetFileSystemInfos() + Sort`、`PowerShell Copy-Item`，并连续 3 次测量冷启动耗时与静默工作集内存，与同机运行中的 Windows Explorer（`explorer.exe`）工作集内存对比。
+- 对照脚本：使用 [tools/verify_bench.ps1](../tools/verify_bench.ps1) 在同一批 100,000 文件与 2,000 小文件数据集上运行 `.NET DirectoryInfo.GetFileSystemInfos() + Sort`、`PowerShell Copy-Item`，并连续 3 次测量冷启动耗时与静默工作集内存，与同机运行中的 Windows Explorer（`explorer.exe`）工作集内存对比。
 
 ## 2. 实测数据汇总
 
