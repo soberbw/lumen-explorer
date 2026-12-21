@@ -1391,6 +1391,32 @@ pub fn render_active_dialog(
                             ),
                         ),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("默认文件视图"))
+                        .child(
+                            div().flex().items_center().gap(scaled_px(6.0)).children(
+                                [
+                                    (lumen_core::ViewMode::Columns, "分栏"),
+                                    (lumen_core::ViewMode::Details, "详情"),
+                                    (lumen_core::ViewMode::Grid, "网格"),
+                                    (lumen_core::ViewMode::PhotoWall, "照片墙"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (vm, lbl))| {
+                                    toolbar_chip(("st-vm", i), lbl, s.default_view_mode == vm, pal).on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.set_pane_view_mode(vm, cx);
+                                        },
+                                    ))
+                                }),
+                            ),
+                        ),
+                )
                 .child(hairline_h(pal))
                 .child(
                     div()

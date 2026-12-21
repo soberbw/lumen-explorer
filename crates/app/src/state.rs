@@ -146,7 +146,7 @@ impl PaneState {
                 show_system: settings.show_system,
                 ..Default::default()
             },
-            view_mode: ViewMode::Details,
+            view_mode: settings.default_view_mode,
             sort,
             grid_size: 132.0,
             generation: 0,

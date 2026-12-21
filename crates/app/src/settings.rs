@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use lumen_core::ViewMode;
 use lumen_core::workspace::{
     ColumnPrefs, Density, FavoriteItem, FolderViewPref, SavedTab, SavedWorkspace, ThemeMode,
 };
@@ -37,6 +38,7 @@ pub struct AppSettings {
     pub theme: ThemeMode,
     pub scale_pct: u32,
     pub density: Density,
+    pub default_view_mode: ViewMode,
     pub show_hidden: bool,
     pub show_system: bool,
     pub folders_first: bool,
@@ -70,6 +72,7 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             scale_pct: 100,
             density: Density::Standard,
+            default_view_mode: ViewMode::Columns,
             show_hidden: false,
             show_system: false,
             folders_first: true,

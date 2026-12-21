@@ -432,7 +432,6 @@ impl LumenWindow {
         pane.filter.category = None;
         pane.filter.aspect = AspectFilter::All;
         if let Some(pf) = pref {
-            pane.view_mode = pf.view_mode;
             pane.sort = pf.sort;
             pane.grid_size = pf.grid_size;
         }
@@ -1259,10 +1258,12 @@ impl LumenWindow {
         let idx = self.active_tab;
         let side = self.active_tab_ref().active_side;
         self.active_pane_mut().view_mode = mode;
+        self.services.settings.default_view_mode = mode;
         if mode == ViewMode::Columns {
             self.sync_columns_root(idx, side);
         }
         self.save_folder_view_pref();
+        let _ = self.services.settings.save();
         cx.notify();
     }
 
