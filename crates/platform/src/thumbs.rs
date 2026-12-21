@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -94,17 +94,34 @@ fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<ThumbnailRgba> {
 
 /// Extracts a system thumbnail (for images, videos, PDFs, Office docs, executables) off the UI thread.
 pub fn extract_shell_thumbnail(path: &Path, size: i32, thumb_only: bool) -> Option<ThumbnailRgba> {
+    let flags = if thumb_only {
+        SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY
+    } else {
+        SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK
+    };
+    extract_shell_image_with_flags(path, size, flags)
+}
+
+/// Extracts the crisp Windows file/shortcut/app icon (`SIIGBF_ICONONLY`).
+pub fn extract_shell_icon(path: &Path, size: i32) -> Option<ThumbnailRgba> {
+    extract_shell_image_with_flags(
+        path,
+        size,
+        SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+    )
+}
+
+fn extract_shell_image_with_flags(
+    path: &Path,
+    size: i32,
+    flags: windows::Win32::UI::Shell::SIIGBF,
+) -> Option<ThumbnailRgba> {
     ensure_com();
     let w = wide(path);
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         let sz = windows::Win32::Foundation::SIZE { cx: size, cy: size };
-        let flags = if thumb_only {
-            SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY
-        } else {
-            SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK
-        };
         let hbmp = factory.GetImage(sz, flags).ok()?;
         let out = hbitmap_to_rgba(hbmp);
         let _ = DeleteObject(hbmp.into());
@@ -112,13 +129,21 @@ pub fn extract_shell_thumbnail(path: &Path, size: i32, thumb_only: bool) -> Opti
     }
 }
 
-/// Decodes image thumbnail directly (with fast JPEG scaling) when appropriate; falls back to Windows Shell thumbnail.
+/// Decodes image thumbnail directly (with fast scaling) or extracts Windows Shell thumbnail / icon.
 pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+
+    if matches!(
+        ext.as_str(),
+        "lnk" | "exe" | "url" | "msi" | "ico" | "bat" | "cmd" | "ps1" | "reg" | "dll"
+    ) {
+        return extract_shell_icon(path, target_px as i32)
+            .or_else(|| extract_shell_thumbnail(path, target_px as i32, false));
+    }
 
     if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
         if let Ok(meta) = std::fs::metadata(path) {

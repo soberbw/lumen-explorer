@@ -39,15 +39,20 @@ pub enum PaneSide {
 #[derive(Default)]
 pub struct BoundedThumbCache {
     map: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    ready: Arc<HashMap<PathBuf, Arc<RenderImage>>>,
     order: VecDeque<PathBuf>,
     pub pending: HashSet<PathBuf>,
 }
 
 impl BoundedThumbCache {
-    const MAX_ENTRIES: usize = 420;
+    const MAX_ENTRIES: usize = 1200;
 
     pub fn get(&self, path: &Path) -> Option<&Option<Arc<RenderImage>>> {
         self.map.get(path)
+    }
+
+    pub fn ready_snapshot(&self) -> Arc<HashMap<PathBuf, Arc<RenderImage>>> {
+        self.ready.clone()
     }
 
     pub fn insert(&mut self, path: PathBuf, img: Option<Arc<RenderImage>>) -> Option<Arc<RenderImage>> {
@@ -55,9 +60,15 @@ impl BoundedThumbCache {
         if !self.map.contains_key(&path) {
             self.order.push_back(path.clone());
         }
+        if let Some(ref ri) = img {
+            Arc::make_mut(&mut self.ready).insert(path.clone(), ri.clone());
+        } else {
+            Arc::make_mut(&mut self.ready).remove(&path);
+        }
         self.map.insert(path, img);
         while self.order.len() > Self::MAX_ENTRIES {
             if let Some(old_key) = self.order.pop_front() {
+                Arc::make_mut(&mut self.ready).remove(&old_key);
                 if let Some(Some(evicted)) = self.map.remove(&old_key) {
                     return Some(evicted);
                 }
@@ -69,6 +80,7 @@ impl BoundedThumbCache {
     pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
         self.pending.clear();
         self.order.clear();
+        Arc::make_mut(&mut self.ready).clear();
         let mut imgs = Vec::new();
         for (_, v) in self.map.drain() {
             if let Some(img) = v {

@@ -1058,28 +1058,26 @@ impl LumenWindow {
         if entry.is_dir() || entry.is_cloud_placeholder() {
             return;
         }
-        if !matches!(
-            entry.category,
-            FileCategory::Image | FileCategory::Video | FileCategory::Document
-        ) {
-            return;
-        }
         if self.services.thumbs.get(&entry.path).is_some()
             || self.services.thumbs.pending.contains(&entry.path)
         {
             return;
         }
-        if self.services.thumbs.pending.len() >= 24 {
+        if self.services.thumbs.pending.len() >= 48 {
             return;
         }
         self.services.thumbs.pending.insert(entry.path.clone());
         let p = entry.path.clone();
         let p_bg = p.clone();
+        let probe_media = matches!(
+            entry.category,
+            FileCategory::Image | FileCategory::Video | FileCategory::Audio
+        );
         cx.spawn(async move |weak, cx| {
             let (rgba, meta) = cx
                 .background_executor()
                 .spawn(async move {
-                    let meta = read_media_metadata(&p_bg);
+                    let meta = if probe_media { read_media_metadata(&p_bg) } else { None };
                     let thumb = load_thumbnail(&p_bg, target_px);
                     (thumb, meta)
                 })
@@ -3636,15 +3634,40 @@ impl LumenWindow {
         let compare_marks = pane_ref.compare_marks.clone();
         let compare_only_diffs = pane_ref.compare_only_diffs;
 
-        // Pump thumbnails/media probes cleanly for visible views
-        if view_mode != ViewMode::Details {
-            let cap = if view_mode == ViewMode::PhotoWall { 40 } else { 32 };
-            for e in entries.iter().take(cap) {
-                self.request_thumbnail_if_needed(e, 240, cx);
+        // Pump real Shell icons & thumbnails cleanly for visible items across all views
+        match view_mode {
+            ViewMode::Columns => {
+                let col_batches: Vec<(Option<PathBuf>, Vec<Entry>)> = pane_ref
+                    .columns
+                    .iter()
+                    .map(|col| (col.selected_path.clone(), col.entries.clone()))
+                    .collect();
+                for (sel_p, col_entries) in col_batches {
+                    let anchor = sel_p
+                        .as_ref()
+                        .and_then(|p| col_entries.iter().position(|e| &e.path == p))
+                        .unwrap_or(0);
+                    let start = anchor.saturating_sub(20);
+                    for e in col_entries.iter().take(48).chain(col_entries.iter().skip(start).take(40)) {
+                        self.request_thumbnail_if_needed(e, 96, cx);
+                    }
+                }
             }
-        } else if self.services.settings.columns.show_media {
-            for e in entries.iter().take(24) {
-                self.request_media_probe_if_needed(e, cx);
+            ViewMode::Details => {
+                let start = cursor_idx.unwrap_or(0).saturating_sub(20);
+                for e in entries.iter().take(55).chain(entries.iter().skip(start).take(40)) {
+                    self.request_thumbnail_if_needed(e, 96, cx);
+                }
+                if self.services.settings.columns.show_media {
+                    for e in entries.iter().take(24).chain(entries.iter().skip(start).take(20)) {
+                        self.request_media_probe_if_needed(e, cx);
+                    }
+                }
+            }
+            ViewMode::Grid | ViewMode::PhotoWall => {
+                for e in entries.iter().take(60) {
+                    self.request_thumbnail_if_needed(e, 240, cx);
+                }
             }
         }
 
@@ -4184,6 +4207,7 @@ impl LumenWindow {
         let entries_arc = Arc::new(entries.to_vec());
         let selection_arc = Arc::new(selection.clone());
         let compare_arc = Arc::new(compare_marks.clone());
+        let thumbs_snap = self.services.thumbs.ready_snapshot();
         let pal_copy = *pal;
         let cols_copy = cols.clone();
         let rename_target = self.inline_rename_target.clone();
@@ -4238,6 +4262,7 @@ impl LumenWindow {
 
                         let e_click = e.clone();
                         let e_rclick = e.clone();
+                        let thumb = thumbs_snap.get(&e.path).cloned();
                         let ent_l = ent_handle.clone();
                         let ent_r = ent_handle.clone();
 
@@ -4310,10 +4335,25 @@ impl LumenWindow {
                                     .gap(scaled_px(8.0))
                                     .child(
                                         div()
+                                            .w(scaled_px(18.0))
+                                            .h(scaled_px(18.0))
                                             .flex_shrink_0()
-                                            .text_size(scaled_px(14.0))
-                                            .text_color(pal_copy.category_color(e.category))
-                                            .child(pal_copy.category_glyph(e.category)),
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .overflow_hidden()
+                                            .child(if let Some(ri) = thumb {
+                                                img(gpui::ImageSource::Render(ri))
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Contain)
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .text_size(scaled_px(14.0))
+                                                    .text_color(pal_copy.category_color(e.category))
+                                                    .child(pal_copy.category_glyph(e.category))
+                                                    .into_any_element()
+                                            }),
                                     )
                                     .child(if is_renaming {
                                         div().flex_1().min_w_0().child(rename_field.clone()).into_any_element()
@@ -4714,6 +4754,7 @@ impl LumenWindow {
             .as_ref()
             .is_some_and(|e| !e.is_dir())
             && !self.services.settings.preview_open;
+        let thumbs_snap = self.services.thumbs.ready_snapshot();
 
         let col_elements: Vec<AnyElement> = pane
             .columns
@@ -4731,6 +4772,7 @@ impl LumenWindow {
                 let item_count = entries_arc.len();
                 let selected_path = col.selected_path.clone();
                 let selection_arc = Arc::new(selection.clone());
+                let thumbs_col = thumbs_snap.clone();
                 let pal_copy = *pal;
                 let ent_handle = cx.entity().clone();
                 let col_dir_rclick = col.dir.clone();
@@ -4782,6 +4824,7 @@ impl LumenWindow {
                                     };
                                     let e_click = e.clone();
                                     let e_rclick = e.clone();
+                                    let thumb = thumbs_col.get(&e.path).cloned();
                                     let ent_l = ent_handle.clone();
                                     let ent_r = ent_handle.clone();
 
@@ -4835,10 +4878,25 @@ impl LumenWindow {
                                                 .gap(scaled_px(6.0))
                                                 .child(
                                                     div()
+                                                        .w(scaled_px(18.0))
+                                                        .h(scaled_px(18.0))
                                                         .flex_shrink_0()
-                                                        .text_size(scaled_px(13.0))
-                                                        .text_color(pal_copy.category_color(e.category))
-                                                        .child(pal_copy.category_glyph(e.category)),
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .overflow_hidden()
+                                                        .child(if let Some(ri) = thumb {
+                                                            img(gpui::ImageSource::Render(ri))
+                                                                .size_full()
+                                                                .object_fit(ObjectFit::Contain)
+                                                                .into_any_element()
+                                                        } else {
+                                                            div()
+                                                                .text_size(scaled_px(13.0))
+                                                                .text_color(pal_copy.category_color(e.category))
+                                                                .child(pal_copy.category_glyph(e.category))
+                                                                .into_any_element()
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
