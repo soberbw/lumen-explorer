@@ -24,8 +24,8 @@ impl Default for WindowBoundsPref {
         Self {
             x: 120.0,
             y: 80.0,
-            width: 1440.0,
-            height: 900.0,
+            width: 1640.0,
+            height: 1000.0,
             maximized: false,
         }
     }

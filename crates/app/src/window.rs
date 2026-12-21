@@ -49,7 +49,7 @@ use crate::dialogs::{DialogInputs, DialogKind, compute_treemap_rects, recompute_
 use crate::preview::{PreviewContent, PreviewState, load_preview_sync, render_preview_body};
 use crate::settings::AppSettings;
 use crate::state::{
-    ActiveTransferJob, PaneSide, PaneState, SharedServices, TabState,
+    ActiveTransferJob, ColumnNode, PaneSide, PaneState, SharedServices, TabState,
     build_archive_entries_for_dir, rgba_to_render_image,
 };
 
@@ -556,6 +556,7 @@ impl LumenWindow {
                         if p.generation == req_gen {
                             p.loading = false;
                             this.tabs[t_idx].update_compare();
+                            this.sync_columns_root(t_idx, side);
                             cx.notify();
                         }
                     });
@@ -843,6 +844,7 @@ impl LumenWindow {
                     p.raw_entries = collected;
                     p.recompute_visible();
                     this.tabs[t_idx].update_compare();
+                    this.sync_columns_root(t_idx, side);
                     cx.notify();
                 }
             });
@@ -1254,9 +1256,223 @@ impl LumenWindow {
     }
 
     pub fn set_pane_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        let idx = self.active_tab;
+        let side = self.active_tab_ref().active_side;
         self.active_pane_mut().view_mode = mode;
+        if mode == ViewMode::Columns {
+            self.sync_columns_root(idx, side);
+        }
         self.save_folder_view_pref();
         cx.notify();
+    }
+
+    fn sync_columns_root(&mut self, tab_idx: usize, side: PaneSide) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let pane = match side {
+            PaneSide::Right => match self.tabs[tab_idx].right.as_mut() {
+                Some(r) => r,
+                None => return,
+            },
+            PaneSide::Left => &mut self.tabs[tab_idx].left,
+        };
+        if let Some(root_dir) = pane.location.as_path().cloned() {
+            let same_root = pane.columns.first().is_some_and(|c| c.dir == root_dir);
+            if same_root {
+                pane.columns[0].entries = pane.visible_entries.clone();
+                pane.columns[0].loading = pane.loading;
+            } else {
+                pane.columns = vec![ColumnNode {
+                    dir: root_dir,
+                    entries: pane.visible_entries.clone(),
+                    loading: pane.loading,
+                    error: pane.error.clone(),
+                    selected_path: None,
+                    scroll: gpui::UniformListScrollHandle::new(),
+                    generation: 1,
+                }];
+                pane.active_col = 0;
+            }
+        } else {
+            pane.columns.clear();
+            pane.active_col = 0;
+        }
+    }
+
+    fn select_column_entry(
+        &mut self,
+        side: PaneSide,
+        col_idx: usize,
+        item_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_idx = self.active_tab;
+        let tab_id = self.tabs[tab_idx].id;
+        let show_hidden = self.services.settings.show_hidden;
+        let show_system = self.services.settings.show_system;
+
+        let tab = &mut self.tabs[tab_idx];
+        tab.active_side = side;
+        let pane = match side {
+            PaneSide::Right => match tab.right.as_mut() {
+                Some(r) => r,
+                None => return,
+            },
+            PaneSide::Left => &mut tab.left,
+        };
+
+        let Some(entry) = pane
+            .columns
+            .get(col_idx)
+            .and_then(|c| c.entries.get(item_idx))
+            .cloned()
+        else {
+            return;
+        };
+
+        pane.active_col = col_idx;
+        pane.columns[col_idx].selected_path = Some(entry.path.clone());
+        pane.columns[col_idx]
+            .scroll
+            .scroll_to_item(item_idx, ScrollStrategy::Top);
+        pane.columns.truncate(col_idx + 1);
+        pane.selection.clear();
+        pane.selection.insert(entry.path.clone());
+
+        let sort_spec = pane.sort;
+        let is_dir = entry.is_dir();
+
+        if is_dir && !matches!(pane.location, Location::RecycleBin) {
+            let child_dir = entry.path.clone();
+            let child_gen = pane.generation.wrapping_add(col_idx as u64 + 100);
+            pane.columns.push(ColumnNode {
+                dir: child_dir.clone(),
+                entries: Vec::new(),
+                loading: true,
+                error: None,
+                selected_path: None,
+                scroll: gpui::UniformListScrollHandle::new(),
+                generation: child_gen,
+            });
+            let scroll_target = pane.columns.len().saturating_sub(1);
+            pane.columns_h_scroll.scroll_to_item(scroll_target);
+            self.trigger_preview_load(Some(entry), 0, cx);
+            cx.notify();
+
+            let dir_sizes_snap = self.services.dir_sizes.clone();
+            cx.spawn(async move |weak, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut all = Vec::new();
+                        let list_res = list_dir_batched(
+                            &child_dir,
+                            4096,
+                            &|| false,
+                            &mut |mut chunk| {
+                                for e in &mut chunk {
+                                    if !show_hidden && e.is_hidden() {
+                                        continue;
+                                    }
+                                    if !show_system && e.is_system() {
+                                        continue;
+                                    }
+                                    if e.is_dir() {
+                                        if let Some(&sz) = dir_sizes_snap.get(&e.path) {
+                                            e.computed_dir_size = Some(sz);
+                                        }
+                                    }
+                                    all.push(e.clone());
+                                }
+                            },
+                        );
+                        lumen_core::sort::sort_entries(&mut all, sort_spec);
+                        (list_res.err().map(|e| e.to_string()), all)
+                    })
+                    .await;
+
+                let _ = weak.update(cx, |this, cx| {
+                    let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                        return;
+                    };
+                    let p = match side {
+                        PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                            Some(r) => r,
+                            None => return,
+                        },
+                        PaneSide::Left => &mut this.tabs[t_idx].left,
+                    };
+                    if let Some(col) = p.columns.get_mut(col_idx + 1) {
+                        if col.generation == child_gen {
+                            col.loading = false;
+                            col.error = res.0;
+                            col.entries = res.1;
+                            p.columns_h_scroll.scroll_to_item(col_idx + 1);
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        } else {
+            // File selected: show right-most inspector column cleanly
+            pane.columns_h_scroll.scroll_to_item(col_idx + 1);
+            self.trigger_preview_load(Some(entry), 0, cx);
+            cx.notify();
+        }
+    }
+
+    fn step_column_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let side = self.active_tab_ref().active_side;
+        let col_idx = self.active_pane().active_col;
+        let Some(col) = self.active_pane().columns.get(col_idx) else {
+            return;
+        };
+        if col.entries.is_empty() {
+            return;
+        }
+        let cur_idx = col
+            .selected_path
+            .as_ref()
+            .and_then(|sel| col.entries.iter().position(|e| &e.path == sel));
+        let next_idx = match cur_idx {
+            Some(i) => (i as isize + delta).clamp(0, (col.entries.len() - 1) as isize) as usize,
+            None => 0,
+        };
+        self.select_column_entry(side, col_idx, next_idx, cx);
+    }
+
+    fn step_column_depth(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let side = self.active_tab_ref().active_side;
+        let pane = self.active_pane();
+        let cur_col = pane.active_col;
+        if delta > 0 {
+            let next_col = cur_col + 1;
+            if let Some(col) = pane.columns.get(next_col) {
+                if !col.entries.is_empty() {
+                    let target_idx = col
+                        .selected_path
+                        .as_ref()
+                        .and_then(|sel| col.entries.iter().position(|e| &e.path == sel))
+                        .unwrap_or(0);
+                    self.select_column_entry(side, next_col, target_idx, cx);
+                }
+            }
+        } else if delta < 0 && cur_col > 0 {
+            let prev_col = cur_col - 1;
+            let pane_mut = self.active_pane_mut();
+            pane_mut.active_col = prev_col;
+            if let Some(col) = pane_mut.columns.get(prev_col) {
+                if let Some(ref sel) = col.selected_path {
+                    pane_mut.selection.clear();
+                    pane_mut.selection.insert(sel.clone());
+                }
+            }
+            pane_mut.columns_h_scroll.scroll_to_item(prev_col);
+            self.update_preview_for_selection(cx);
+            cx.notify();
+        }
     }
 
     pub fn toggle_sort_column(&mut self, key: SortKey, cx: &mut Context<Self>) {
@@ -1914,7 +2130,7 @@ impl LumenWindow {
                 }
             }
             CommandId::NewFolder | CommandId::NewTextFile => {
-                if let Some(dir) = self.active_pane().location.as_path().cloned() {
+                if let Some(dir) = self.active_pane().active_target_dir() {
                     let is_dir = cmd == CommandId::NewFolder;
                     self.dialog = Some(DialogKind::NewItem { is_dir, parent: dir });
                     self.dialog_inputs.new_item_name.update(cx, |tf, cx| {
@@ -2099,7 +2315,7 @@ impl LumenWindow {
                 }
             }
             CommandId::BatchRename => {
-                let Some(dir) = self.active_pane().location.as_path().cloned() else {
+                let Some(dir) = self.active_pane().active_target_dir() else {
                     self.push_toast("请在本地文件夹中使用批量重命名", cx);
                     return;
                 };
@@ -2173,7 +2389,7 @@ impl LumenWindow {
                 }
             }
             CommandId::Paste => {
-                let Some(dest) = self.active_pane().location.as_path().cloned() else {
+                let Some(dest) = self.active_pane().active_target_dir() else {
                     return;
                 };
                 if let Some(cb) = read_files_from_clipboard() {
@@ -2255,6 +2471,7 @@ impl LumenWindow {
             CommandId::ViewDetails => self.set_pane_view_mode(ViewMode::Details, cx),
             CommandId::ViewGrid => self.set_pane_view_mode(ViewMode::Grid, cx),
             CommandId::ViewPhotoWall => self.set_pane_view_mode(ViewMode::PhotoWall, cx),
+            CommandId::ViewColumns => self.set_pane_view_mode(ViewMode::Columns, cx),
             CommandId::ToggleHidden => {
                 self.services.settings.show_hidden = !self.services.settings.show_hidden;
                 let sh = self.services.settings.show_hidden;
@@ -2502,6 +2719,10 @@ impl LumenWindow {
                     self.execute_command(CommandId::ViewPhotoWall, window, cx);
                     return;
                 }
+                "4" | "$" => {
+                    self.execute_command(CommandId::ViewColumns, window, cx);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2558,6 +2779,10 @@ impl LumenWindow {
                 }
                 "3" => {
                     self.execute_command(CommandId::ViewPhotoWall, window, cx);
+                    return;
+                }
+                "4" => {
+                    self.execute_command(CommandId::ViewColumns, window, cx);
                     return;
                 }
                 "a" => {
@@ -2655,8 +2880,30 @@ impl LumenWindow {
                     self.open_entry(&entry, cx);
                 }
             }
-            "up" => self.move_list_cursor(-1, mods.shift, cx),
-            "down" => self.move_list_cursor(1, mods.shift, cx),
+            "up" => {
+                if self.active_pane().view_mode == ViewMode::Columns {
+                    self.step_column_cursor(-1, cx);
+                } else {
+                    self.move_list_cursor(-1, mods.shift, cx);
+                }
+            }
+            "down" => {
+                if self.active_pane().view_mode == ViewMode::Columns {
+                    self.step_column_cursor(1, cx);
+                } else {
+                    self.move_list_cursor(1, mods.shift, cx);
+                }
+            }
+            "left" => {
+                if self.active_pane().view_mode == ViewMode::Columns {
+                    self.step_column_depth(-1, cx);
+                }
+            }
+            "right" => {
+                if self.active_pane().view_mode == ViewMode::Columns {
+                    self.step_column_depth(1, cx);
+                }
+            }
             "home" => self.jump_list_cursor(0, mods.shift, cx),
             "end" => {
                 let len = self.active_pane().visible_entries.len();
@@ -3028,6 +3275,11 @@ impl LumenWindow {
                     .child(toolbar_chip("vm-wall", "照片墙", view_mode == ViewMode::PhotoWall, pal).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.execute_command(CommandId::ViewPhotoWall, window, cx);
+                        }),
+                    ))
+                    .child(toolbar_chip("vm-col", "分栏", view_mode == ViewMode::Columns, pal).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.execute_command(CommandId::ViewColumns, window, cx);
                         }),
                     ))
                     .child(toolbar_chip("dual-btn", "双栏", is_dual, pal).on_click(cx.listener(
@@ -3457,6 +3709,7 @@ impl LumenWindow {
                     pal,
                     cx,
                 ),
+                ViewMode::Columns => self.render_columns_view(side, pal, cx),
             }
         };
 
@@ -4437,6 +4690,305 @@ impl LumenWindow {
                             })
                     }))
             }))
+            .into_any_element()
+    }
+
+    fn render_columns_view(
+        &self,
+        side: PaneSide,
+        pal: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pane = match side {
+            PaneSide::Right => self.active_tab_ref().right.as_ref().unwrap(),
+            PaneSide::Left => &self.active_tab_ref().left,
+        };
+        let active_col = pane.active_col;
+        let columns_h_scroll = pane.columns_h_scroll.clone();
+        let selection = pane.selection.clone();
+        let sid = if side == PaneSide::Left { 0usize } else { 1 };
+        let show_inspector = self
+            .preview
+            .target
+            .as_ref()
+            .is_some_and(|e| !e.is_dir())
+            && !self.services.settings.preview_open;
+
+        let col_elements: Vec<AnyElement> = pane
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(col_idx, col)| {
+                let is_active_col = col_idx == active_col;
+                let col_title = col
+                    .dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| col.dir.to_string_lossy().into_owned());
+                let entries_arc = Arc::new(col.entries.clone());
+                let item_count = entries_arc.len();
+                let selected_path = col.selected_path.clone();
+                let selection_arc = Arc::new(selection.clone());
+                let pal_copy = *pal;
+                let ent_handle = cx.entity().clone();
+                let col_dir_rclick = col.dir.clone();
+
+                let body_el = if col.loading && item_count == 0 {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(scaled_px(12.0))
+                        .text_color(pal.text_subtle)
+                        .child("加载中…")
+                        .into_any_element()
+                } else if let Some(ref err) = col.error {
+                    div()
+                        .flex_1()
+                        .p(scaled_px(12.0))
+                        .text_size(scaled_px(12.0))
+                        .text_color(pal.danger)
+                        .child(err.clone())
+                        .into_any_element()
+                } else if item_count == 0 {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(scaled_px(12.0))
+                        .text_color(pal.text_subtle)
+                        .child("空文件夹")
+                        .into_any_element()
+                } else {
+                    uniform_list(
+                        ("col-ul", sid * 100 + col_idx),
+                        item_count,
+                        move |range, _window, _cx| {
+                            range
+                                .map(|idx| {
+                                    let e = &entries_arc[idx];
+                                    let is_path_sel = selected_path.as_ref() == Some(&e.path)
+                                        || selection_arc.contains(&e.path);
+                                    let row_bg = if is_path_sel && is_active_col {
+                                        pal_copy.selection
+                                    } else if is_path_sel {
+                                        pal_copy.wash_strong
+                                    } else {
+                                        pal_copy.surface
+                                    };
+                                    let e_click = e.clone();
+                                    let e_rclick = e.clone();
+                                    let ent_l = ent_handle.clone();
+                                    let ent_r = ent_handle.clone();
+
+                                    div()
+                                        .id(("col-row", col_idx * 100_000 + idx))
+                                        .h(scaled_px(28.0))
+                                        .w_full()
+                                        .px(scaled_px(8.0))
+                                        .rounded(scaled_px(5.0))
+                                        .bg(row_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(scaled_px(6.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(pal_copy.wash))
+                                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                                            cx.stop_propagation();
+                                            ent_l.update(cx, |this, cx| {
+                                                this.context_menu = None;
+                                                if ev.click_count >= 2 {
+                                                    this.open_entry(&e_click, cx);
+                                                } else {
+                                                    this.select_column_entry(side, col_idx, idx, cx);
+                                                    this.focus_handle.focus(window, cx);
+                                                }
+                                            });
+                                        })
+                                        .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            let pos = ev.position;
+                                            ent_r.update(cx, |this, cx| {
+                                                this.select_column_entry(side, col_idx, idx, cx);
+                                                let dir_path = Some(e_rclick.path.parent().map(PathBuf::from).unwrap_or_default());
+                                                this.context_menu = Some(ContextMenuState {
+                                                    x: pos.x.into(),
+                                                    y: pos.y.into(),
+                                                    target_entries: vec![e_rclick.clone()],
+                                                    dir_path,
+                                                    is_recycle_bin: false,
+                                                });
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .flex()
+                                                .items_center()
+                                                .gap(scaled_px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(scaled_px(13.0))
+                                                        .text_color(pal_copy.category_color(e.category))
+                                                        .child(pal_copy.category_glyph(e.category)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .truncate()
+                                                        .text_size(scaled_px(13.0))
+                                                        .font_weight(if is_path_sel { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                                                        .text_color(if is_path_sel && is_active_col {
+                                                            pal_copy.accent
+                                                        } else {
+                                                            pal_copy.text
+                                                        })
+                                                        .child(e.name.to_string()),
+                                                ),
+                                        )
+                                        .when(e.is_dir(), |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(scaled_px(12.0))
+                                                    .text_color(if is_path_sel { pal_copy.accent } else { pal_copy.text_subtle })
+                                                    .child("›"),
+                                            )
+                                        })
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(&col.scroll)
+                    .size_full()
+                    .into_any_element()
+                };
+
+                div()
+                    .id(("miller-col", sid * 100 + col_idx))
+                    .w(scaled_px(244.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(pal.surface)
+                    .border_r_1()
+                    .border_color(if is_active_col { pal.line_strong } else { pal.line })
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(scaled_px(28.0))
+                            .px(scaled_px(10.0))
+                            .bg(pal.sidebar)
+                            .border_b_1()
+                            .border_color(pal.line)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(scaled_px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(scaled_px(12.0))
+                                    .font_weight(if is_active_col { FW_SEMIBOLD } else { FW_MEDIUM })
+                                    .text_color(if is_active_col { pal.text } else { pal.text_muted })
+                                    .child(col_title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(scaled_px(11.0))
+                                    .text_color(pal.text_subtle)
+                                    .child(format!("{item_count} 项")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .p(scaled_px(4.0))
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.active_tab_mut().active_side = side;
+                                this.active_pane_mut().active_col = col_idx;
+                                this.context_menu = Some(ContextMenuState {
+                                    x: ev.position.x.into(),
+                                    y: ev.position.y.into(),
+                                    target_entries: Vec::new(),
+                                    dir_path: Some(col_dir_rclick.clone()),
+                                    is_recycle_bin: false,
+                                });
+                                cx.notify();
+                            }))
+                            .child(body_el),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let inspector_col = if show_inspector {
+            let pdf_prev = {
+                let ent = cx.entity().clone();
+                Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
+                    ent.update(cx, |this, cx| this.step_pdf_page(-1, cx));
+                }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
+            };
+            let pdf_next = {
+                let ent = cx.entity().clone();
+                Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
+                    ent.update(cx, |this, cx| this.step_pdf_page(1, cx));
+                }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
+            };
+            let open_ext = {
+                let ent = cx.entity().clone();
+                Box::new(move |p: &Path, _w: &mut Window, cx: &mut gpui::App| {
+                    let p = p.to_path_buf();
+                    ent.update(cx, |this, cx| this.open_external_path(&p, cx));
+                }) as Box<dyn Fn(&Path, &mut Window, &mut gpui::App)>
+            };
+            Some(
+                div()
+                    .id(("miller-inspector", sid))
+                    .w(scaled_px(290.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(pal.sidebar)
+                    .border_r_1()
+                    .border_color(pal.line)
+                    .overflow_y_scroll()
+                    .p(scaled_px(12.0))
+                    .child(render_preview_body(
+                        &self.preview,
+                        pal,
+                        false,
+                        Some(pdf_prev),
+                        Some(pdf_next),
+                        Some(open_ext),
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .id(("miller-cols-wrap", sid))
+            .size_full()
+            .overflow_x_scroll()
+            .track_scroll(&columns_h_scroll)
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .children(col_elements)
+            .when_some(inspector_col, |d, ic| d.child(ic))
             .into_any_element()
     }
 

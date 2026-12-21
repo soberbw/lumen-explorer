@@ -10,6 +10,7 @@ pub enum ViewMode {
     Details,
     Grid,
     PhotoWall,
+    Columns,
 }
 
 impl ViewMode {
@@ -18,6 +19,7 @@ impl ViewMode {
             Self::Details => "详情列表",
             Self::Grid => "图标网格",
             Self::PhotoWall => "比例照片墙",
+            Self::Columns => "分栏视图",
         }
     }
 }

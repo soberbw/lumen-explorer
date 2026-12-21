@@ -90,6 +90,16 @@ pub struct ActiveTransferJob {
     pub finished: bool,
 }
 
+pub struct ColumnNode {
+    pub dir: PathBuf,
+    pub entries: Vec<Entry>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub selected_path: Option<PathBuf>,
+    pub scroll: UniformListScrollHandle,
+    pub generation: u64,
+}
+
 pub struct PaneState {
     pub history: NavHistory,
     pub location: Location,
@@ -108,6 +118,9 @@ pub struct PaneState {
     pub cancel_flag: Arc<AtomicBool>,
     pub list_scroll: UniformListScrollHandle,
     pub grid_scroll: ScrollHandle,
+    pub columns: Vec<ColumnNode>,
+    pub active_col: usize,
+    pub columns_h_scroll: ScrollHandle,
     pub compare_marks: Option<HashMap<String, DiffKind>>,
     pub compare_only_diffs: bool,
     pub archive_all: Vec<ArchiveEntryInfo>,
@@ -140,6 +153,9 @@ impl PaneState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: ScrollHandle::new(),
+            columns: Vec::new(),
+            active_col: 0,
+            columns_h_scroll: ScrollHandle::new(),
             compare_marks: None,
             compare_only_diffs: false,
             archive_all: Vec::new(),
@@ -217,6 +233,30 @@ impl PaneState {
     }
 
     pub fn selected_entries(&self) -> Vec<Entry> {
+        if self.view_mode == ViewMode::Columns {
+            if let Some(col) = self.columns.get(self.active_col) {
+                let hits: Vec<Entry> = col
+                    .entries
+                    .iter()
+                    .filter(|e| self.selection.contains(&e.path))
+                    .cloned()
+                    .collect();
+                if !hits.is_empty() {
+                    return hits;
+                }
+            }
+            for col in self.columns.iter().rev() {
+                let hits: Vec<Entry> = col
+                    .entries
+                    .iter()
+                    .filter(|e| self.selection.contains(&e.path))
+                    .cloned()
+                    .collect();
+                if !hits.is_empty() {
+                    return hits;
+                }
+            }
+        }
         self.visible_entries
             .iter()
             .filter(|e| self.selection.contains(&e.path))
@@ -225,9 +265,30 @@ impl PaneState {
     }
 
     pub fn focused_entry(&self) -> Option<&Entry> {
+        if self.view_mode == ViewMode::Columns {
+            if let Some(col) = self.columns.get(self.active_col) {
+                if let Some(ref sel) = col.selected_path {
+                    if let Some(e) = col.entries.iter().find(|e| &e.path == sel) {
+                        return Some(e);
+                    }
+                }
+                if let Some(e) = col.entries.iter().find(|e| self.selection.contains(&e.path)) {
+                    return Some(e);
+                }
+            }
+        }
         self.cursor_idx
             .and_then(|i| self.visible_entries.get(i))
             .or_else(|| self.visible_entries.iter().find(|e| self.selection.contains(&e.path)))
+    }
+
+    pub fn active_target_dir(&self) -> Option<PathBuf> {
+        if self.view_mode == ViewMode::Columns {
+            if let Some(col) = self.columns.get(self.active_col) {
+                return Some(col.dir.clone());
+            }
+        }
+        self.location.as_path().cloned()
     }
 
     pub fn select_single(&mut self, idx: usize) {
