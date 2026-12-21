@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use gpui::{FontFeatures, FontWeight, Hsla, Pixels, px, rgb};
 use lumen_core::FileCategory;
 
-pub const UI_FONT: &str = "Segoe UI Variable Text";
+pub const UI_FONT: &str = "HarmonyOS Sans SC";
 pub const MONO_FONT: &str = "Cascadia Mono";
 
 static SCALE_PCT: AtomicU32 = AtomicU32::new(100);

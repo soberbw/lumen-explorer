@@ -9,7 +9,7 @@ use lumen_core::history::Location;
 use lumen_core::rename::CaseMode;
 use lumen_core::workspace::{Density, ThemeMode};
 use lumen_platform::transfer::{ConflictAction, VerifyMode};
-use lumen_ui::theme::{FW_MEDIUM, FW_SEMIBOLD, MONO_FONT, SCALES, ThemePalette, hex, scaled_px};
+use lumen_ui::theme::{FW_MEDIUM, FW_SEMIBOLD, SCALES, ThemePalette, UI_FONT, hex, scaled_px};
 use lumen_ui::{ButtonTone, action_button, hairline_h, switch_control, toolbar_chip};
 
 use crate::commands::{COMMANDS, CommandId};
@@ -174,7 +174,7 @@ pub fn render_active_dialog(
                                     d.child(
                                         div()
                                             .text_size(scaled_px(11.0))
-                                            .font_family(MONO_FONT)
+                                            .font_family(UI_FONT)
                                             .text_color(pal.text_subtle)
                                             .child(cmd.shortcut),
                                     )
@@ -448,7 +448,7 @@ pub fn render_active_dialog(
                                     .min_w_0()
                                     .flex_1()
                                     .text_size(scaled_px(12.0))
-                                    .font_family(MONO_FONT)
+                                    .font_family(UI_FONT)
                                     .text_color(pal.text_muted)
                                     .truncate()
                                     .child(if hashing {
@@ -1322,7 +1322,7 @@ pub fn render_active_dialog(
             let el = div()
                 .flex()
                 .flex_col()
-                .gap(scaled_px(6.0))
+                .gap(scaled_px(4.0))
                 .child(
                     div()
                         .flex()
@@ -1592,7 +1592,7 @@ pub fn render_active_dialog(
                         .items_center()
                         .justify_between()
                         .gap(scaled_px(8.0))
-                        .pt(scaled_px(4.0))
+                        .pt(scaled_px(2.0))
                         .child(
                             div()
                                 .min_w_0()
@@ -1601,7 +1601,10 @@ pub fn render_active_dialog(
                                 .text_size(scaled_px(11.0))
                                 .text_color(pal.text_subtle)
                                 .truncate()
-                                .child(format!("配置路径：{}", crate::settings::AppSettings::file_path().to_string_lossy())),
+                                .child(format!(
+                                    "字体：HarmonyOS Sans SC · 配置：{}",
+                                    crate::settings::AppSettings::file_path().to_string_lossy()
+                                )),
                         )
                         .child(
                             div()
@@ -1664,15 +1667,15 @@ pub fn render_active_dialog(
                 .id("dialog-panel")
                 .w(scaled_px(width_px))
                 .max_w(gpui::relative(0.92))
-                .max_h(gpui::relative(0.88))
-                .p(scaled_px(18.0))
+                .max_h(gpui::relative(0.92))
+                .p(scaled_px(14.0))
                 .rounded(scaled_px(12.0))
                 .bg(pal.elevated)
                 .border_1()
                 .border_color(pal.line_strong)
                 .flex()
                 .flex_col()
-                .gap(scaled_px(12.0))
+                .gap(scaled_px(8.0))
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })

@@ -5887,12 +5887,19 @@ fn location_breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
     }
 }
 
+const HMOS_REGULAR: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf");
+const HMOS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Medium.ttf");
+
 pub fn open_main_window(initial_paths: Vec<PathBuf>) {
     let settings = AppSettings::load();
     let w = settings.window.width.max(780.0);
     let h = settings.window.height.max(520.0);
     let app = gpui::Application::with_platform(gpui_platform::current_platform(false));
     app.run(move |cx| {
+        let _ = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(HMOS_REGULAR),
+            std::borrow::Cow::Borrowed(HMOS_MEDIUM),
+        ]);
         let bounds = gpui::Bounds::centered(None, size(px(w), px(h)), cx);
         let win_bounds = if settings.window.maximized {
             WindowBounds::Maximized(bounds)

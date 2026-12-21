@@ -8,9 +8,10 @@ During architecture research, open-source projects including `Arke`, `rustyfiles
 - **Arke** (`AGPL-3.0-only`): Studied strictly for architectural concepts (GPUI DX11 rendering trade-offs, ICU pinyin generation approach). Zero source code from Arke was copied into Lumen, preserving Lumen's clean MIT licensing.
 - **rustyfiles** (`MIT`) & **Pulse** (`Apache-2.0`): Architectural ideas (per-drive unprivileged USN cursor sync, Fast NTFS `$R/$I` Recycle Bin pairs, justified aspect-preserving Photo Wall) were independently implemented inside Lumen's workspace crates.
 
-## 2. Embedded Data
+## 2. Embedded Data & Fonts
 
 - `crates/core/data/pinyin.txt` & `crates/core/data/pinyin_poly.txt`: Generated locally via `tools/gen_pinyin.ps1` using Windows `System32\icu.dll` (`Han-Latin` transliteration data, subject to the **Unicode License v3**).
+- `crates/app/assets/fonts/HarmonyOS_Sans_SC_Regular.ttf` & `HarmonyOS_Sans_SC_Medium.ttf`: Unmodified copies of **HarmonyOS Sans SC** (Copyright © 2021 Huawei Device Co., Ltd.), bundled under the **HarmonyOS Sans Fonts License Agreement** (retained verbatim at [crates/app/assets/fonts/HARMONYOS_LICENSE.txt](crates/app/assets/fonts/HARMONYOS_LICENSE.txt)). Not redistributed as standalone font files.
 
 ## 3. Rust Crate Dependencies (Permissive Licenses)
 
