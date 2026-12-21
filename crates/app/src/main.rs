@@ -29,12 +29,57 @@ fn main() {
         return;
     }
 
-    let paths: Vec<PathBuf> = args
-        .into_iter()
-        .filter(|a| !a.starts_with("--"))
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut shell_forward: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let a = &args[idx];
+        let lower = a.to_ascii_lowercase();
+        if a.starts_with("--") {
+            idx += 1;
+            continue;
+        }
+        if lower.starts_with("::") || lower.starts_with("shell:") {
+            shell_forward.push(a.clone());
+            idx += 1;
+            continue;
+        }
+        if lower == "/select," || lower == "/select" {
+            if let Some(next) = args.get(idx + 1) {
+                let p = PathBuf::from(next.trim_matches('"'));
+                if p.exists() {
+                    paths.push(p);
+                }
+                idx += 2;
+                continue;
+            }
+        } else if let Some(rest) = a
+            .strip_prefix("/select,")
+            .or_else(|| a.strip_prefix("/SELECT,"))
+        {
+            let p = PathBuf::from(rest.trim_matches('"'));
+            if p.exists() {
+                paths.push(p);
+            }
+            idx += 1;
+            continue;
+        } else if matches!(lower.as_str(), "/e," | "/e" | "/n," | "/n" | "/separate") {
+            idx += 1;
+            continue;
+        }
+        let p = PathBuf::from(a);
+        if p.exists() {
+            paths.push(p);
+        }
+        idx += 1;
+    }
+
+    if !shell_forward.is_empty() && paths.is_empty() {
+        let _ = std::process::Command::new("explorer.exe")
+            .args(&shell_forward)
+            .spawn();
+        return;
+    }
 
     window::open_main_window(paths);
 }

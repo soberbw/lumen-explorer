@@ -389,3 +389,60 @@ pub fn system_prefers_dark_mode() -> bool {
 pub fn dummy_lresult() -> LRESULT {
     LRESULT(0)
 }
+
+/// Checks if `HKCU\Software\Classes\Directory\shell\open\command` currently points to `lumen.exe`.
+pub fn is_registered_as_default_explorer() -> bool {
+    let out = std::process::Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Classes\Directory\shell\open\command",
+            "/ve",
+        ])
+        .creation_flags(0x0800_0000)
+        .output();
+    if let Ok(o) = out {
+        let txt = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+        return txt.contains("lumen.exe");
+    }
+    false
+}
+
+/// Registers or unregisters Lumen as the per-user default handler for filesystem folders & drives (`HKCU` only).
+/// Never modifies `HKLM`, virtual Shell CLSIDs, or `explorer.exe` taskbar/desktop.
+pub fn set_default_explorer(enable: bool) -> anyhow::Result<()> {
+    let targets = [
+        r"HKCU\Software\Classes\Directory\shell",
+        r"HKCU\Software\Classes\Drive\shell",
+    ];
+    if enable {
+        let exe = std::env::current_exe()?;
+        let cmd_val = format!("\"{}\" \"%1\"", exe.display());
+        for base in targets {
+            let open_cmd = format!(r"{base}\open\command");
+            let s1 = std::process::Command::new("reg.exe")
+                .args(["add", base, "/ve", "/t", "REG_SZ", "/d", "open", "/f"])
+                .creation_flags(0x0800_0000)
+                .status()?;
+            let s2 = std::process::Command::new("reg.exe")
+                .args(["add", &open_cmd, "/ve", "/t", "REG_SZ", "/d", &cmd_val, "/f"])
+                .creation_flags(0x0800_0000)
+                .status()?;
+            if !s1.success() || !s2.success() {
+                anyhow::bail!("写入注册表项失败: {base}");
+            }
+        }
+    } else {
+        for base in targets {
+            let open_key = format!(r"{base}\open");
+            let _ = std::process::Command::new("reg.exe")
+                .args(["delete", &open_key, "/f"])
+                .creation_flags(0x0800_0000)
+                .status();
+            let _ = std::process::Command::new("reg.exe")
+                .args(["delete", base, "/ve", "/f"])
+                .creation_flags(0x0800_0000)
+                .status();
+        }
+    }
+    Ok(())
+}

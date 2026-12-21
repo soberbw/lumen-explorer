@@ -226,12 +226,24 @@ impl LumenWindow {
         if !initial_paths.is_empty() {
             for p in initial_paths {
                 let id = services.alloc_id();
-                let loc = Location::Path(p);
+                let (open_dir, select_target) = if p.is_file() {
+                    (
+                        p.parent().map(PathBuf::from).unwrap_or_else(|| p.clone()),
+                        Some(p),
+                    )
+                } else {
+                    (p, None)
+                };
+                let loc = Location::Path(open_dir);
+                let mut left_pane = PaneState::new(loc, &services.settings);
+                if let Some(target_file) = select_target {
+                    left_pane.selection.insert(target_file);
+                }
                 tabs.push(TabState {
                     id,
                     pinned: false,
                     custom_title: None,
-                    left: PaneState::new(loc, &services.settings),
+                    left: left_pane,
                     right: None,
                     active_side: PaneSide::Left,
                     compare_active: false,
@@ -4914,18 +4926,19 @@ impl gpui::Render for LumenWindow {
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
+        let wb = window.bounds().size;
+        let win_w: f32 = f32::from(wb.width).max(760.0);
+        let win_h: f32 = f32::from(wb.height).max(500.0);
         let is_max = window.is_maximized();
         let scale_factor = (self.services.settings.scale_pct as f32) / 100.0;
-        let logical_w = (vp_w / scale_factor).max(760.0);
-        let logical_h = (vp_h / scale_factor).max(500.0);
         if !self.bounds_save_pending
-            && ((logical_w - self.services.settings.window.width).abs() > 4.0
-                || (logical_h - self.services.settings.window.height).abs() > 4.0
+            && ((win_w - self.services.settings.window.width).abs() > 4.0
+                || (win_h - self.services.settings.window.height).abs() > 4.0
                 || is_max != self.services.settings.window.maximized)
         {
             if !is_max {
-                self.services.settings.window.width = logical_w;
-                self.services.settings.window.height = logical_h;
+                self.services.settings.window.width = win_w;
+                self.services.settings.window.height = win_h;
             }
             self.services.settings.window.maximized = is_max;
             self.bounds_save_pending = true;
