@@ -73,6 +73,7 @@ debug = false
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
-strip = "debuginfo"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -94,6 +94,56 @@ pub struct LumenWindow {
     pub bounds_save_pending: bool,
 }
 
+#[derive(Clone)]
+struct DraggedPaths {
+    paths: Vec<PathBuf>,
+    from_shelf: bool,
+}
+
+struct DragBadge {
+    label: SharedString,
+    pal: ThemePalette,
+}
+
+impl gpui::Render for DragBadge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(scaled_px(10.0))
+            .py(scaled_px(5.0))
+            .rounded(scaled_px(6.0))
+            .bg(self.pal.elevated)
+            .border_1()
+            .border_color(self.pal.accent)
+            .text_size(scaled_px(12.0))
+            .font_weight(FW_MEDIUM)
+            .text_color(self.pal.text)
+            .whitespace_nowrap()
+            .child(self.label.clone())
+    }
+}
+
+fn drag_paths_for(entry_path: &Path, selection: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    if selection.contains(entry_path) && selection.len() > 1 {
+        selection.iter().cloned().collect()
+    } else {
+        vec![entry_path.to_path_buf()]
+    }
+}
+
+fn build_drag_badge(dp: &DraggedPaths, pal: ThemePalette, cx: &mut gpui::App) -> gpui::Entity<DragBadge> {
+    let label: SharedString = if dp.paths.len() > 1 {
+        format!("拖动 {} 个项目", dp.paths.len()).into()
+    } else {
+        dp.paths
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "文件".to_owned())
+            .into()
+    };
+    cx.new(|_| DragBadge { label, pal })
+}
+
 impl Focusable for LumenWindow {
     fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
@@ -310,7 +360,7 @@ impl LumenWindow {
             inline_rename_field,
             context_menu: None,
             tools_menu_open: false,
-            shelf_open: false,
+            shelf_open: true,
             toast: None,
             bounds_save_pending: false,
         };
@@ -558,8 +608,16 @@ impl LumenWindow {
                         };
                         if p.generation == req_gen {
                             p.loading = false;
+                            let has_sel = !p.selection.is_empty();
                             this.tabs[t_idx].update_compare();
                             this.sync_columns_root(t_idx, side);
+                            if t_idx == this.active_tab
+                                && side == this.active_tab_ref().active_side
+                                && has_sel
+                                && this.preview.target.is_none()
+                            {
+                                this.update_preview_for_selection(cx);
+                            }
                             cx.notify();
                         }
                     });
@@ -2305,7 +2363,14 @@ impl LumenWindow {
                 cx.notify();
             }
             CommandId::ToggleShelf => {
-                self.shelf_open = !self.shelf_open;
+                if !self.services.settings.preview_open {
+                    self.services.settings.preview_open = true;
+                    let _ = self.services.settings.save();
+                    self.update_preview_for_selection(cx);
+                    self.shelf_open = true;
+                } else {
+                    self.shelf_open = !self.shelf_open;
+                }
                 cx.notify();
             }
             CommandId::Refresh => {
@@ -3819,6 +3884,20 @@ impl LumenWindow {
                     this.begin_transfer(TransferOp::Copy, paths.paths().to_vec(), dest_dir, cx);
                 }
             }))
+            .on_drop::<DraggedPaths>(cx.listener(move |this, dp: &DraggedPaths, _, cx| {
+                this.active_tab_mut().active_side = side;
+                let dest = match side {
+                    PaneSide::Right => this.active_tab_ref().right.as_ref().and_then(|r| r.location.as_path().cloned()),
+                    PaneSide::Left => this.active_tab_ref().left.location.as_path().cloned(),
+                };
+                if let Some(dest_dir) = dest {
+                    let same_parent_only = !dp.from_shelf
+                        && dp.paths.iter().all(|p| p.parent() == Some(dest_dir.as_path()));
+                    if !same_parent_only && !dp.paths.is_empty() {
+                        this.begin_transfer(TransferOp::Copy, dp.paths.clone(), dest_dir, cx);
+                    }
+                }
+            }))
             .when(show_filter_strip, |d| {
                 d.child(
                     div()
@@ -4344,6 +4423,7 @@ impl LumenWindow {
 
                         let e_click = e.clone();
                         let e_rclick = e.clone();
+                        let drag_paths = drag_paths_for(&e.path, selection_arc.as_ref());
                         let thumb = thumbs_snap.get(&e.path).cloned();
                         let ent_l = ent_handle.clone();
                         let ent_r = ent_handle.clone();
@@ -4365,8 +4445,11 @@ impl LumenWindow {
                             .gap(scaled_px(8.0))
                             .text_size(scaled_px(13.0))
                             .hover(|s| s.bg(pal_copy.wash))
+                            .on_drag(
+                                DraggedPaths { paths: drag_paths, from_shelf: false },
+                                move |dp, _, _, cx| build_drag_badge(dp, pal_copy, cx),
+                            )
                             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                                cx.stop_propagation();
                                 ent_l.update(cx, |this, cx| {
                                     this.context_menu = None;
                                     this.active_tab_mut().active_side = side;
@@ -4583,6 +4666,8 @@ impl LumenWindow {
                 let selected = selection.contains(&e.path);
                 let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
                 let e_click = e.clone();
+                let drag_paths = drag_paths_for(&e.path, selection);
+                let pal_drag = *pal;
                 let hover = pal.wash;
 
                 div()
@@ -4599,8 +4684,11 @@ impl LumenWindow {
                     .gap(scaled_px(6.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
+                    .on_drag(
+                        DraggedPaths { paths: drag_paths, from_shelf: false },
+                        move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
+                    )
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
                         this.context_menu = None;
                         this.active_tab_mut().active_side = side;
                         if ev.click_count >= 2 {
@@ -4708,6 +4796,8 @@ impl LumenWindow {
                         .children(other_items.into_iter().map(|(orig_idx, e)| {
                             let selected = selection.contains(&e.path);
                             let e_click = e.clone();
+                            let drag_paths = drag_paths_for(&e.path, selection);
+                            let pal_drag = *pal;
                             div()
                                 .id(("wall-o", orig_idx))
                                 .h(scaled_px(30.0))
@@ -4721,8 +4811,11 @@ impl LumenWindow {
                                 .gap(scaled_px(6.0))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover))
+                                .on_drag(
+                                    DraggedPaths { paths: drag_paths, from_shelf: false },
+                                    move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
+                                )
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                                    cx.stop_propagation();
                                     this.active_tab_mut().active_side = side;
                                     if ev.click_count >= 2 {
                                         this.open_entry(&e_click, cx);
@@ -4750,6 +4843,8 @@ impl LumenWindow {
                         let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
                         let dur = e.media.map(|m| m.duration_ms).filter(|&d| d > 0);
                         let e_click = e.clone();
+                        let drag_paths = drag_paths_for(&e.path, selection);
+                        let pal_drag = *pal;
 
                         div()
                             .id(("wall-m", orig_idx))
@@ -4762,8 +4857,11 @@ impl LumenWindow {
                             .border_2()
                             .border_color(if selected { pal.accent } else { pal.line })
                             .cursor_pointer()
+                            .on_drag(
+                                DraggedPaths { paths: drag_paths, from_shelf: false },
+                                move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
+                            )
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
                                 this.active_tab_mut().active_side = side;
                                 if ev.click_count >= 2 {
                                     this.open_entry(&e_click, cx);
@@ -4906,6 +5004,7 @@ impl LumenWindow {
                                     };
                                     let e_click = e.clone();
                                     let e_rclick = e.clone();
+                                    let drag_paths = drag_paths_for(&e.path, selection_arc.as_ref());
                                     let thumb = thumbs_col.get(&e.path).cloned();
                                     let ent_l = ent_handle.clone();
                                     let ent_r = ent_handle.clone();
@@ -4923,8 +5022,11 @@ impl LumenWindow {
                                         .gap(scaled_px(6.0))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(pal_copy.wash))
+                                        .on_drag(
+                                            DraggedPaths { paths: drag_paths, from_shelf: false },
+                                            move |dp, _, _, cx| build_drag_badge(dp, pal_copy, cx),
+                                        )
                                         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                                            cx.stop_propagation();
                                             ent_l.update(cx, |this, cx| {
                                                 this.context_menu = None;
                                                 if ev.click_count >= 2 {
@@ -5280,6 +5382,11 @@ impl LumenWindow {
                             }
                         }
                         this.shelf_open = true;
+                        if !this.services.settings.preview_open {
+                            this.services.settings.preview_open = true;
+                            let _ = this.services.settings.save();
+                            this.update_preview_for_selection(cx);
+                        }
                         this.push_toast("已加入暂存架", cx);
                     }))
                     .into_any_element(),
@@ -5655,13 +5762,13 @@ impl gpui::Render for LumenWindow {
         } else {
             0.0
         };
+        let preview_w_logical = self.services.settings.preview_width.max(360.0);
         let preview_px = if preview_on {
-            self.services.settings.preview_width * scale_factor
+            preview_w_logical * scale_factor
         } else {
             0.0
         };
-        let shelf_px = if shelf_on { 210.0 * scale_factor } else { 0.0 };
-        let avail_w = (vp_w - sidebar_px - preview_px - shelf_px).max(300.0);
+        let avail_w = (vp_w - sidebar_px - preview_px).max(300.0);
         let pane_content_w = if has_right_pane { avail_w * 0.5 } else { avail_w };
 
         let top_tabs = self.render_top_tabs(&pal, window, cx);
@@ -5698,61 +5805,126 @@ impl gpui::Render for LumenWindow {
                     ent.update(cx, |this, cx| this.open_external_path(&p, cx));
                 }) as Box<dyn Fn(&Path, &mut Window, &mut gpui::App)>
             };
-            Some(
-                div()
-                    .id("preview-pane-scroll")
-                    .w(scaled_px(self.services.settings.preview_width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(pal.sidebar)
-                    .border_l_1()
-                    .border_color(pal.line)
-                    .overflow_y_scroll()
-                    .p(scaled_px(12.0))
-                    .child(render_preview_body(
-                        &self.preview,
-                        &pal,
-                        false,
-                        Some(pdf_prev),
-                        Some(pdf_next),
-                        Some(open_ext),
-                    )),
-            )
-        } else {
-            None
-        };
 
-        let shelf_panel = if shelf_on {
             let shelf_items = self.services.shelf.clone();
             let cur_dir = self.active_pane().location.as_path().cloned();
-            Some(
+            let can_stage = !self.active_pane().selected_entries().is_empty();
+            let hover_shelf = pal.wash;
+
+            let docked_shelf = if shelf_on {
+                let drag_accent = pal.accent;
+                let drag_wash = pal.accent_soft;
                 div()
-                    .w(scaled_px(210.0))
-                    .h_full()
+                    .id("docked-shelf-box")
+                    .h(scaled_px(210.0))
                     .flex_shrink_0()
-                    .bg(pal.sidebar)
-                    .border_l_1()
+                    .border_t_1()
                     .border_color(pal.line)
                     .p(scaled_px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(scaled_px(8.0))
+                    .gap(scaled_px(6.0))
+                    .drag_over::<DraggedPaths>(move |s, _, _, _| s.border_t_2().border_color(drag_accent).bg(drag_wash))
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_t_2().border_color(drag_accent).bg(drag_wash))
+                    .on_drop::<DraggedPaths>(cx.listener(|this, dp: &DraggedPaths, _, cx| {
+                        let mut added = 0usize;
+                        for p in &dp.paths {
+                            if !this.services.shelf.contains(p) {
+                                this.services.shelf.push(p.clone());
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            this.push_toast(format!("已暂存 {added} 个项目"), cx);
+                        }
+                        cx.notify();
+                    }))
+                    .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        let mut added = 0usize;
+                        for p in paths.paths() {
+                            if !this.services.shelf.contains(p) {
+                                this.services.shelf.push(p.clone());
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            this.push_toast(format!("已暂存 {added} 个项目"), cx);
+                        }
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child(format!("暂存架 ({})", shelf_items.len())))
+                            .gap(scaled_px(6.0))
                             .child(
-                                icon_btn("shelf-clr", "清空", false, shelf_items.is_empty(), &pal).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.services.shelf.clear();
-                                        cx.notify();
-                                    }),
-                                ),
+                                div()
+                                    .text_size(scaled_px(12.0))
+                                    .font_weight(FW_SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(format!("文件暂存架 ({})", shelf_items.len())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(scaled_px(4.0))
+                                    .child(
+                                        icon_btn("shelf-add-sel", "+ 加入选中", false, !can_stage, &pal).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                let sel = this.active_pane().selected_entries();
+                                                let mut added = 0usize;
+                                                for e in sel {
+                                                    if !this.services.shelf.contains(&e.path) {
+                                                        this.services.shelf.push(e.path);
+                                                        added += 1;
+                                                    }
+                                                }
+                                                if added > 0 {
+                                                    this.push_toast(format!("已加入 {added} 项到暂存架"), cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .when(!shelf_items.is_empty(), |d| {
+                                        d.child(
+                                            icon_btn("shelf-clr", "清空", false, false, &pal).on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.services.shelf.clear();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        icon_btn("shelf-collapse", "▾", false, false, &pal).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.shelf_open = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
-                    .child(
+                    .child(if shelf_items.is_empty() {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .rounded(scaled_px(6.0))
+                            .bg(pal.input_bg)
+                            .border_1()
+                            .border_color(pal.line)
+                            .px(scaled_px(10.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(scaled_px(11.0))
+                            .text_color(pal.text_subtle)
+                            .child("拖入文件、右键或点「+ 加入选中」暂存跨目录移动")
+                            .into_any_element()
+                    } else {
                         div()
                             .id("shelf-list")
                             .flex_1()
@@ -5760,45 +5932,138 @@ impl gpui::Render for LumenWindow {
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(scaled_px(4.0))
+                            .gap(scaled_px(3.0))
                             .children(shelf_items.iter().enumerate().map(|(i, p)| {
-                                let nm = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                let nm = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
+                                let p_rm = p.clone();
+                                let p_drag = p.clone();
+                                let pal_sh = pal;
                                 div()
                                     .id(("sh-i", i))
-                                    .px(scaled_px(6.0))
+                                    .px(scaled_px(7.0))
                                     .py(scaled_px(4.0))
                                     .rounded(scaled_px(4.0))
                                     .bg(pal.input_bg)
-                                    .text_size(scaled_px(12.0))
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(nm)
-                            })),
-                    )
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(scaled_px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_shelf))
+                                    .on_drag(
+                                        DraggedPaths { paths: vec![p_drag], from_shelf: true },
+                                        move |dp, _, _, cx| build_drag_badge(dp, pal_sh, cx),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(scaled_px(12.0))
+                                            .text_color(pal.text)
+                                            .child(nm),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("sh-rm", i))
+                                            .px(scaled_px(4.0))
+                                            .rounded(scaled_px(3.0))
+                                            .text_size(scaled_px(11.0))
+                                            .text_color(pal.text_subtle)
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(pal.danger))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.services.shelf.retain(|x| x != &p_rm);
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    )
+                            }))
+                            .into_any_element()
+                    })
                     .when_some(cur_dir, |d, dest| {
                         let d_cp = dest.clone();
                         let d_mv = dest;
                         let dis = shelf_items.is_empty();
-                        d.child(
-                            div()
-                                .flex()
-                                .gap(scaled_px(6.0))
-                                .child(
-                                    action_button("sh-cp", "复制到此", ButtonTone::Secondary, dis, &pal)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let list = this.services.shelf.clone();
-                                            this.begin_transfer(TransferOp::Copy, list, d_cp.clone(), cx);
-                                        })),
-                                )
-                                .child(
-                                    action_button("sh-mv", "移动到此", ButtonTone::Primary, dis, &pal)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let list = std::mem::take(&mut this.services.shelf);
-                                            this.begin_transfer(TransferOp::Move, list, d_mv.clone(), cx);
-                                        })),
-                                ),
-                        )
-                    }),
+                        d.when(!dis, |x| {
+                            x.child(
+                                div()
+                                    .flex()
+                                    .gap(scaled_px(6.0))
+                                    .child(
+                                        action_button("sh-cp", "复制到此", ButtonTone::Secondary, false, &pal)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let list = this.services.shelf.clone();
+                                                this.begin_transfer(TransferOp::Copy, list, d_cp.clone(), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        action_button("sh-mv", "移动到此", ButtonTone::Primary, false, &pal)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let list = std::mem::take(&mut this.services.shelf);
+                                                this.begin_transfer(TransferOp::Move, list, d_mv.clone(), cx);
+                                            })),
+                                    ),
+                            )
+                        })
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .id("shelf-collapsed-bar")
+                    .h(scaled_px(32.0))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(pal.line)
+                    .px(scaled_px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_shelf))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shelf_open = true;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(scaled_px(12.0))
+                            .font_weight(FW_MEDIUM)
+                            .text_color(pal.text_muted)
+                            .child(format!("文件暂存架 ({})", shelf_items.len())),
+                    )
+                    .child(div().text_size(scaled_px(11.0)).text_color(pal.text_subtle).child("▴ 展开"))
+                    .into_any_element()
+            };
+
+            Some(
+                div()
+                    .w(scaled_px(preview_w_logical))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(pal.sidebar)
+                    .border_l_1()
+                    .border_color(pal.line)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("preview-pane-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p(scaled_px(12.0))
+                            .child(render_preview_body(
+                                &self.preview,
+                                &pal,
+                                false,
+                                Some(pdf_prev),
+                                Some(pdf_next),
+                                Some(open_ext),
+                            )),
+                    )
+                    .child(docked_shelf),
             )
         } else {
             None
@@ -5846,8 +6111,7 @@ impl gpui::Render for LumenWindow {
                     .when_some(sidebar, |d, s| d.child(s))
                     .child(left_pane)
                     .when_some(right_pane, |d, rp| d.child(hairline_v(&pal)).child(rp))
-                    .when_some(preview_panel, |d, pp| d.child(pp))
-                    .when_some(shelf_panel, |d, sp| d.child(sp)),
+                    .when_some(preview_panel, |d, pp| d.child(pp)),
             )
             .child(status_bar)
             .when_some(tools_menu, |d, tm| d.child(tm))

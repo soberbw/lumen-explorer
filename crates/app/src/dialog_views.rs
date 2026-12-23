@@ -77,12 +77,12 @@ pub fn render_active_dialog(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .pt(scaled_px(4.0))
+                        .pt(scaled_px(2.0))
                         .child(
                             div()
                                 .text_size(scaled_px(12.0))
                                 .text_color(pal.text_subtle)
-                                .child("方向键 ← / → 切换项目 · 空格或 Esc 关闭"),
+                                .child("方向键 ← / → 切换 · 空格或 Esc 关闭"),
                         )
                         .child(
                             div()
@@ -100,7 +100,7 @@ pub fn render_active_dialog(
                         ),
                 )
                 .into_any_element();
-            (format!("快速预览 · {entry_name}"), 760.0, el)
+            (entry_name, 1020.0, el)
         }
 
         DialogKind::CommandPalette => {

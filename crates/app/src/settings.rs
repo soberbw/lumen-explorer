@@ -78,8 +78,8 @@ impl Default for AppSettings {
             folders_first: true,
             sidebar_visible: true,
             sidebar_width: 214.0,
-            preview_open: false,
-            preview_width: 300.0,
+            preview_open: true,
+            preview_width: 360.0,
             confirm_permanent_delete: true,
             verify_after_copy: VerifyMode::Quick,
             restore_last_session: true,
@@ -103,7 +103,10 @@ impl AppSettings {
         let path = Self::file_path();
         if let Ok(bytes) = fs::read(&path) {
             let clean = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-            if let Ok(parsed) = serde_json::from_slice::<Self>(clean) {
+            if let Ok(mut parsed) = serde_json::from_slice::<Self>(clean) {
+                if (parsed.preview_width - 300.0).abs() < 1.0 {
+                    parsed.preview_width = 360.0;
+                }
                 return parsed;
             }
         }

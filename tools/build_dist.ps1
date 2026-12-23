@@ -31,6 +31,17 @@ Lumen 文件资源管理器 v0.1.1 (绿色便携版)
 Compress-Archive -Path (Join-Path $PortableDir '*') -DestinationPath $PortableZip -Force
 
 # 2. Build Self-Contained User Installer + Uninstaller (Lumen-Setup-x64.exe)
+$DeflateExe = Join-Path $Root 'target\release\lumen.exe.deflate'
+$srcStream = [IO.File]::OpenRead($ReleaseExe)
+$dstStream = [IO.File]::Create($DeflateExe)
+$deflate = [IO.Compression.DeflateStream]::new($dstStream, [IO.Compression.CompressionLevel]::Optimal)
+try {
+    $srcStream.CopyTo($deflate)
+} finally {
+    $deflate.Dispose()
+    $dstStream.Dispose()
+    $srcStream.Dispose()
+}
 cargo build --release --manifest-path (Join-Path $Root 'tools\setup\Cargo.toml') --offline
 Copy-Item (Join-Path $Root 'tools\setup\target\release\lumen-setup.exe') $SetupExe
 

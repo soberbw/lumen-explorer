@@ -198,7 +198,7 @@ pub fn load_preview_sync(
         FileCategory::Code | FileCategory::Document => {
             match read_text_preview(&entry.path, 128 * 1024) {
                 Ok(tp) if !tp.is_binary => {
-                    let lines = highlight_code(&entry.path, &tp.text, dark, 180);
+                    let lines = highlight_code(&entry.path, &tp.text, dark, 360);
                     PreviewContent::Code {
                         encoding: tp.encoding.label().to_owned(),
                         truncated: tp.truncated,
@@ -239,6 +239,32 @@ pub fn load_preview_sync(
     }
 }
 
+fn preview_image_box(
+    ri: Arc<RenderImage>,
+    box_h: gpui::Pixels,
+    pad: gpui::Pixels,
+    pal: &ThemePalette,
+) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .h(box_h)
+        .p(pad)
+        .rounded(scaled_px(8.0))
+        .bg(pal.input_bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .child(
+            img(gpui::ImageSource::Render(ri))
+                .max_w_full()
+                .max_h_full()
+                .h(box_h - pad * 2.0)
+                .object_fit(ObjectFit::Contain),
+        )
+        .into_any_element()
+}
+
 pub fn render_preview_body(
     state: &PreviewState,
     pal: &ThemePalette,
@@ -258,7 +284,7 @@ pub fn render_preview_body(
         .into_any_element();
     };
 
-    let media_max_h = if large { scaled_px(260.0) } else { scaled_px(200.0) };
+    let media_max_h = if large { scaled_px(560.0) } else { scaled_px(200.0) };
 
     let content_block = match &state.content {
         PreviewContent::Empty => div().into_any_element(),
@@ -280,28 +306,15 @@ pub fn render_preview_body(
             .flex()
             .flex_col()
             .gap(scaled_px(8.0))
-            .child(
-                div()
-                    .w_full()
-                    .h(media_max_h)
-                    .rounded(scaled_px(8.0))
-                    .bg(pal.input_bg)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .child(
-                        img(gpui::ImageSource::Render(image.clone()))
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(scaled_px(12.0))
-                    .text_color(pal.text_muted)
-                    .child(format!("分辨率：{width} × {height} px")),
-            )
+            .child(preview_image_box(image.clone(), media_max_h, scaled_px(4.0), pal))
+            .when(!large, |d| {
+                d.child(
+                    div()
+                        .text_size(scaled_px(12.0))
+                        .text_color(pal.text_muted)
+                        .child(format!("分辨率：{width} × {height} px")),
+                )
+            })
             .into_any_element(),
         PreviewContent::MediaThumb {
             image,
@@ -326,21 +339,9 @@ pub fn render_preview_body(
                 .flex_col()
                 .gap(scaled_px(8.0))
                 .when_some(image.clone(), |d, ri| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .h(media_max_h)
-                            .rounded(scaled_px(8.0))
-                            .bg(pal.input_bg)
-                            .overflow_hidden()
-                            .child(
-                                img(gpui::ImageSource::Render(ri))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            ),
-                    )
+                    d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), pal))
                 })
-                .when(!meta_parts.is_empty(), |d| {
+                .when(!large && !meta_parts.is_empty(), |d| {
                     d.child(
                         div()
                             .text_size(scaled_px(12.0))
@@ -371,19 +372,7 @@ pub fn render_preview_body(
             .flex_col()
             .gap(scaled_px(8.0))
             .when_some(image.clone(), |d, ri| {
-                d.child(
-                    div()
-                        .w_full()
-                        .h(media_max_h)
-                        .rounded(scaled_px(8.0))
-                        .bg(pal.input_bg)
-                        .overflow_hidden()
-                        .child(
-                            img(gpui::ImageSource::Render(ri))
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                )
+                d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), pal))
             })
             .child(
                 div()
@@ -439,7 +428,7 @@ pub fn render_preview_body(
             lines,
             raw_text,
         } => {
-            let max_show = if large { 140 } else { 65 };
+            let max_show = if large { 360 } else { 75 };
             let txt_for_copy = raw_text.clone();
             div()
                 .flex()
@@ -475,7 +464,7 @@ pub fn render_preview_body(
                     div()
                         .id("code-preview-scroll")
                         .w_full()
-                        .max_h(if large { scaled_px(440.0) } else { scaled_px(260.0) })
+                        .max_h(if large { scaled_px(560.0) } else { scaled_px(260.0) })
                         .overflow_y_scroll()
                         .p(scaled_px(8.0))
                         .rounded(scaled_px(6.0))
@@ -499,11 +488,16 @@ pub fn render_preview_body(
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .flex()
                                         .flex_wrap()
-                                        .min_w_0()
                                         .children(line.spans.iter().map(|sp| {
-                                            div().text_color(hex(sp.rgb)).child(sp.text.clone())
+                                            div()
+                                                .max_w_full()
+                                                .text_color(hex(sp.rgb))
+                                                .child(sp.text.clone())
                                         })),
                                 )
                         })),
@@ -523,7 +517,7 @@ pub fn render_preview_body(
             .child(
                 div()
                     .id("archive-preview-list")
-                    .max_h(scaled_px(240.0))
+                    .max_h(if large { scaled_px(520.0) } else { scaled_px(240.0) })
                     .overflow_y_scroll()
                     .rounded(scaled_px(6.0))
                     .bg(pal.input_bg)
@@ -577,19 +571,9 @@ pub fn render_preview_body(
             .flex_col()
             .gap(scaled_px(8.0))
             .when_some(image.clone(), |d, ri| {
-                d.child(
-                    div()
-                        .w_full()
-                        .h(scaled_px(160.0))
-                        .rounded(scaled_px(8.0))
-                        .bg(pal.input_bg)
-                        .overflow_hidden()
-                        .child(
-                            img(gpui::ImageSource::Render(ri))
-                                .size_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                )
+                let box_h = if large { scaled_px(320.0) } else { scaled_px(160.0) };
+                let pad = if large { scaled_px(20.0) } else { scaled_px(14.0) };
+                d.child(preview_image_box(ri, box_h, pad, pal))
             })
             .child(
                 div()
@@ -599,6 +583,10 @@ pub fn render_preview_body(
             )
             .into_any_element(),
     };
+
+    if large {
+        return content_block;
+    }
 
     let mut rows = vec![
         ("类型", entry.category.label_zh().to_owned()),

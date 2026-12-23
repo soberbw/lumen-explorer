@@ -2,10 +2,11 @@
 
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const LUMEN_EXE: &[u8] = include_bytes!("../../../target/release/lumen.exe");
+const LUMEN_EXE_DEFLATE: &[u8] = include_bytes!("../../../target/release/lumen.exe.deflate");
 const LICENSE_TXT: &[u8] = include_bytes!("../../../LICENSE");
 
 #[link(name = "user32")]
@@ -71,7 +72,9 @@ fn do_install(install_dir: &Path, create_shortcuts: bool, register_uninstall: bo
     let lic_dst = install_dir.join("LICENSE.txt");
     let uninst_dst = install_dir.join("Lumen-Uninstall.exe");
 
-    fs::write(&exe_dst, LUMEN_EXE).map_err(|e| format!("写入 lumen.exe 失败：{e}"))?;
+    let mut dec = flate2::read::DeflateDecoder::new(LUMEN_EXE_DEFLATE);
+    let mut out = fs::File::create(&exe_dst).map_err(|e| format!("创建 lumen.exe 失败：{e}"))?;
+    io::copy(&mut dec, &mut out).map_err(|e| format!("解压写入 lumen.exe 失败：{e}"))?;
     fs::write(&lic_dst, LICENSE_TXT).map_err(|e| format!("写入 LICENSE.txt 失败：{e}"))?;
     if let Ok(self_exe) = env::current_exe() {
         let _ = fs::copy(self_exe, &uninst_dst);
@@ -103,7 +106,7 @@ fn do_install(install_dir: &Path, create_shortcuts: bool, register_uninstall: bo
             "$k = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Lumen'; \
              New-Item -Path $k -Force | Out-Null; \
              Set-ItemProperty -Path $k -Name DisplayName -Value 'Lumen 文件资源管理器'; \
-             Set-ItemProperty -Path $k -Name DisplayVersion -Value '0.1.0'; \
+             Set-ItemProperty -Path $k -Name DisplayVersion -Value '0.1.1'; \
              Set-ItemProperty -Path $k -Name Publisher -Value 'Lumen Contributors'; \
              Set-ItemProperty -Path $k -Name InstallLocation -Value '{dir_s}'; \
              Set-ItemProperty -Path $k -Name DisplayIcon -Value '{exe_s}'; \
@@ -177,7 +180,7 @@ fn main() {
 
     if !silent
         && !msg_confirm(
-            "安装 Lumen 文件资源管理器 v0.1.0",
+            "安装 Lumen 文件资源管理器 v0.1.1",
             &format!(
                 "将安装轻量级现代文件资源管理器 Lumen 到用户目录：\n\n{}\n\n• 不更改系统默认文件关联或接管 Shell\n• 随时可通过“应用和功能”完全卸载",
                 install_dir.display()
