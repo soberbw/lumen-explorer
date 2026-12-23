@@ -71,6 +71,7 @@ pub fn call_sta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> an
 }
 
 pub fn open_with_default_app(path: &Path) -> anyhow::Result<()> {
+    ensure_com();
     let w_path = wide(path);
     let w_verb = wide("open");
     let mut sei = SHELLEXECUTEINFOW {

@@ -28,10 +28,14 @@ use lumen_platform::recycle::{
     move_to_recycle_bin, restore_bin_item, restore_fast_recycled,
 };
 use lumen_platform::shell::{
-    apply_window_theme_and_backdrop, find_locking_processes, open_terminal_in, open_with_default_app,
-    open_with_dialog, show_native_context_menu, system_prefers_dark_mode,
+    apply_window_theme_and_backdrop, find_locking_processes, is_registered_as_default_explorer,
+    open_terminal_in, open_with_default_app, open_with_dialog, set_default_explorer,
+    show_native_context_menu, system_prefers_dark_mode,
 };
-use lumen_platform::thumbs::{load_thumbnail, read_media_metadata};
+use lumen_platform::thumbs::{
+    extract_shell_icon, load_cloud_cached_thumbnail, load_cloud_thumbnail, load_thumbnail,
+    read_media_metadata, read_media_metadata_safe,
+};
 use lumen_platform::transfer::{
     ConflictAction, TransferControl, TransferOp, build_transfer_plan, detect_conflicts,
     execute_transfer,
@@ -613,6 +617,7 @@ impl LumenWindow {
                             .collect();
                         p.loading = false;
                         p.recompute_visible();
+                        this.sync_columns_root(t_idx, side);
                         cx.notify();
                     });
                 })
@@ -652,9 +657,11 @@ impl LumenWindow {
                                 p.raw_entries = build_archive_entries_for_dir(&ap, &all, &inner_dir);
                                 p.archive_all = all;
                                 p.recompute_visible();
+                                this.sync_columns_root(t_idx, side);
                             }
                             Err(e) => {
                                 p.error = Some(e.to_string());
+                                this.sync_columns_root(t_idx, side);
                             }
                         }
                         cx.notify();
@@ -982,8 +989,25 @@ impl LumenWindow {
     }
 
     pub fn open_external_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if let Err(e) = open_with_default_app(path) {
-            self.push_error(format!("无法打开文件：{e}"), cx);
+        let p = path.to_path_buf();
+        let (tx, rx) = flume::bounded::<anyhow::Result<()>>(1);
+        match std::thread::Builder::new()
+            .name("lumen-open-ext".into())
+            .spawn(move || {
+                let res = open_with_default_app(&p);
+                let _ = tx.send(res);
+            }) {
+            Ok(_) => {
+                cx.spawn(async move |weak, cx| {
+                    if let Ok(Err(e)) = rx.recv_async().await {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.push_error(format!("无法打开文件：{e}"), cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(e) => self.push_error(format!("无法打开文件：{e}"), cx),
         }
     }
 
@@ -1055,7 +1079,9 @@ impl LumenWindow {
     }
 
     pub fn request_thumbnail_if_needed(&mut self, entry: &Entry, target_px: u32, cx: &mut Context<Self>) {
-        if entry.is_dir() || entry.is_cloud_placeholder() {
+        let is_cloud = entry.is_cloud_placeholder();
+        let is_media = matches!(entry.category, FileCategory::Image | FileCategory::Video);
+        if entry.is_dir() || (is_cloud && !is_media) {
             return;
         }
         if self.services.thumbs.get(&entry.path).is_some()
@@ -1063,7 +1089,8 @@ impl LumenWindow {
         {
             return;
         }
-        if self.services.thumbs.pending.len() >= 48 {
+        let max_pending = if is_cloud { 24 } else { 48 };
+        if self.services.thumbs.pending.len() >= max_pending {
             return;
         }
         self.services.thumbs.pending.insert(entry.path.clone());
@@ -1074,14 +1101,39 @@ impl LumenWindow {
             FileCategory::Image | FileCategory::Video | FileCategory::Audio
         );
         cx.spawn(async move |weak, cx| {
-            let (rgba, meta) = cx
-                .background_executor()
-                .spawn(async move {
-                    let meta = if probe_media { read_media_metadata(&p_bg) } else { None };
-                    let thumb = load_thumbnail(&p_bg, target_px);
-                    (thumb, meta)
-                })
-                .await;
+            let (rgba, meta) = if is_cloud {
+                let (tx, rx) = flume::bounded(1);
+                let _ = std::thread::Builder::new()
+                    .name("lumen-cloud-thumb".into())
+                    .spawn(move || {
+                        let cloud_thumb = load_cloud_cached_thumbnail(&p_bg, target_px)
+                            .or_else(|| load_cloud_thumbnail(&p_bg, target_px));
+                        let meta = if probe_media {
+                            read_media_metadata_safe(&p_bg, true).or_else(|| {
+                                cloud_thumb.as_ref().map(|t| lumen_core::MediaMeta {
+                                    width: t.width,
+                                    height: t.height,
+                                    duration_ms: 0,
+                                    fps_milli: 0,
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        let thumb = cloud_thumb
+                            .or_else(|| extract_shell_icon(&p_bg, target_px as i32));
+                        let _ = tx.send((thumb, meta));
+                    });
+                rx.recv_async().await.unwrap_or((None, None))
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        let meta = if probe_media { read_media_metadata(&p_bg) } else { None };
+                        let thumb = load_thumbnail(&p_bg, target_px);
+                        (thumb, meta)
+                    })
+                    .await
+            };
             let _ = weak.update(cx, |this, cx| {
                 let ri = rgba.as_ref().and_then(rgba_to_render_image);
                 if let Some(evicted) = this.services.thumbs.insert(p.clone(), ri) {
@@ -3636,7 +3688,7 @@ impl LumenWindow {
 
         // Pump real Shell icons & thumbnails cleanly for visible items across all views
         match view_mode {
-            ViewMode::Columns => {
+            ViewMode::Columns if matches!(loc, Location::Path(_)) => {
                 let col_batches: Vec<(Option<PathBuf>, Vec<Entry>)> = pane_ref
                     .columns
                     .iter()
@@ -3653,7 +3705,7 @@ impl LumenWindow {
                     }
                 }
             }
-            ViewMode::Details => {
+            ViewMode::Details | ViewMode::Columns => {
                 let start = cursor_idx.unwrap_or(0).saturating_sub(20);
                 for e in entries.iter().take(55).chain(entries.iter().skip(start).take(40)) {
                     self.request_thumbnail_if_needed(e, 96, cx);
@@ -3703,7 +3755,10 @@ impl LumenWindow {
             .into_any_element()
         } else {
             match view_mode {
-                ViewMode::Details => self.render_details_list(
+                ViewMode::Columns if matches!(loc, Location::Path(_)) => {
+                    self.render_columns_view(side, pal, cx)
+                }
+                ViewMode::Details | ViewMode::Columns => self.render_details_list(
                     side,
                     pane_content_w,
                     &entries,
@@ -3733,7 +3788,6 @@ impl LumenWindow {
                     pal,
                     cx,
                 ),
-                ViewMode::Columns => self.render_columns_view(side, pal, cx),
             }
         };
 
@@ -3917,6 +3971,7 @@ impl LumenWindow {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(scaled_px(12.0))
                     .child(
                         div()
                             .flex()
@@ -3935,7 +3990,34 @@ impl LumenWindow {
                                     .text_color(pal.text_subtle)
                                     .child("Ctrl+K 全盘秒搜（支持拼音首字母） · 空格快速预览 · Ctrl+\\ 双窗格 · Ctrl+Shift+P 命令面板"),
                             ),
-                    ),
+                    )
+                    .child({
+                        let is_def = is_registered_as_default_explorer();
+                        div().flex_shrink_0().child(
+                            action_button(
+                                "hm-def-exp",
+                                if is_def { "✓ 默认资源管理器（点击还原）" } else { "设为默认资源管理器" },
+                                if is_def { ButtonTone::Secondary } else { ButtonTone::Primary },
+                                false,
+                                pal,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let target = !is_def;
+                                match set_default_explorer(target) {
+                                    Ok(()) => this.push_toast(
+                                        if target {
+                                            "已设为默认文件夹打开程序（桌面/他处打开文件夹将使用 Lumen）"
+                                        } else {
+                                            "已恢复为 Windows 原生资源管理器"
+                                        },
+                                        cx,
+                                    ),
+                                    Err(e) => this.push_error(format!("切换系统集成失败：{e}"), cx),
+                                }
+                                cx.notify();
+                            })),
+                        )
+                    }),
             )
             .child(
                 div()

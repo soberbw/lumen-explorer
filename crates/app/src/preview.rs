@@ -11,7 +11,10 @@ use lumen_formats::archive::ArchiveEntryInfo;
 use lumen_formats::highlight::{HighlightedLine, highlight_code};
 use lumen_formats::text::read_text_preview;
 use lumen_platform::foldersize::compute_folder_size;
-use lumen_platform::thumbs::{load_thumbnail, read_media_metadata, render_pdf_page};
+use lumen_platform::thumbs::{
+    load_cloud_thumbnail_priority, load_thumbnail, read_media_metadata, read_media_metadata_safe,
+    render_pdf_page,
+};
 use lumen_ui::theme::{FW_SEMIBOLD, MONO_FONT, ThemePalette, hex, scaled_px};
 
 use crate::state::rgba_to_render_image;
@@ -91,6 +94,37 @@ pub fn load_preview_sync(
     }
 
     if entry.is_cloud_placeholder() {
+        if matches!(entry.category, FileCategory::Image | FileCategory::Video) {
+            let thumb = load_cloud_thumbnail_priority(&entry.path, max_img_px);
+            if let Some(t) = thumb {
+                if let Some(ri) = rgba_to_render_image(&t) {
+                    let meta = read_media_metadata_safe(&entry.path, true);
+                    if entry.category == FileCategory::Image {
+                        let (w, h) = (
+                            meta.map_or(t.width, |m| if m.width > 0 { m.width } else { t.width }),
+                            meta.map_or(t.height, |m| if m.height > 0 { m.height } else { t.height }),
+                        );
+                        return PreviewContent::Image {
+                            image: ri,
+                            width: w,
+                            height: h,
+                        };
+                    }
+                    let m = meta.unwrap_or_default();
+                    return PreviewContent::MediaThumb {
+                        image: Some(ri),
+                        width: m.width,
+                        height: m.height,
+                        duration_ms: m.duration_ms,
+                        fps_milli: m.fps_milli,
+                    };
+                }
+            }
+            return PreviewContent::BinaryOrFallback {
+                image: None,
+                note: "云端占位文件（暂无可用缩略图，未下载到本地）\n双击或按 Enter 可由系统下载并打开".into(),
+            };
+        }
         return PreviewContent::BinaryOrFallback {
             image: None,
             note: "云端占位文件（未下载到本地），为避免触发下载已跳过内容预览".into(),

@@ -1328,6 +1328,29 @@ pub fn render_active_dialog(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .child(div().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child("设为默认文件夹与磁盘打开程序（仅当前用户，可随时还原）"))
+                        .child(switch_control("st-defexp", is_default_exp, pal).on_click(cx.listener(move |this, _, _, cx| {
+                            let target = !is_default_exp;
+                            match lumen_platform::shell::set_default_explorer(target) {
+                                Ok(()) => this.push_toast(
+                                    if target {
+                                        "已设为默认文件夹打开程序（桌面/他处打开文件夹将使用 Lumen）"
+                                    } else {
+                                        "已恢复为 Windows 原生资源管理器"
+                                    },
+                                    cx,
+                                ),
+                                Err(e) => this.push_error(format!("切换系统集成失败：{e}"), cx),
+                            }
+                            cx.notify();
+                        }))),
+                )
+                .child(hairline_h(pal))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("外观主题"))
                         .child(
                             div().flex().items_center().gap(scaled_px(6.0)).children(
@@ -1487,28 +1510,6 @@ pub fn render_active_dialog(
                                 }),
                             ),
                         ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("设为默认文件夹与磁盘打开程序（仅当前用户，可随时还原）"))
-                        .child(switch_control("st-defexp", is_default_exp, pal).on_click(cx.listener(move |this, _, _, cx| {
-                            let target = !is_default_exp;
-                            match lumen_platform::shell::set_default_explorer(target) {
-                                Ok(()) => this.push_toast(
-                                    if target {
-                                        "已设为默认文件夹打开程序（桌面/他处打开文件夹将使用 Lumen）"
-                                    } else {
-                                        "已恢复为 Windows 原生资源管理器"
-                                    },
-                                    cx,
-                                ),
-                                Err(e) => this.push_error(format!("切换系统集成失败：{e}"), cx),
-                            }
-                            cx.notify();
-                        }))),
                 )
                 .child(hairline_h(pal))
                 .child(

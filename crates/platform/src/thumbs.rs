@@ -10,10 +10,10 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::Shell::PropertiesSystem::{GPS_FASTPROPERTIESONLY, IPropertyStore};
 use windows::Win32::UI::Shell::{
     IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    SIIGBF_ICONONLY, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -100,6 +100,63 @@ pub fn extract_shell_thumbnail(path: &Path, size: i32, thumb_only: bool) -> Opti
         SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK
     };
     extract_shell_image_with_flags(path, size, flags)
+}
+
+/// Extracts thumbnails for cloud placeholders (OneDrive / iCloud Drive) without hydrating full files.
+/// Tries Explorer's local thumbcache first (`SIIGBF_INCACHEONLY`), then bounds concurrent
+/// `SIIGBF_THUMBNAILONLY` requests so cloud providers cannot stall background workers.
+pub fn load_cloud_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct CloudGate {
+        in_flight: Mutex<usize>,
+        cv: Condvar,
+    }
+    struct Guard<'a>(&'a CloudGate);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let mut n = self.0.in_flight.lock().unwrap();
+            *n = n.saturating_sub(1);
+            self.0.cv.notify_one();
+        }
+    }
+    static GATE: OnceLock<CloudGate> = OnceLock::new();
+
+    if let Some(cached) = load_cloud_cached_thumbnail(path, target_px) {
+        return Some(cached);
+    }
+
+    let sz = target_px.clamp(32, 1280) as i32;
+    let gate = GATE.get_or_init(|| CloudGate {
+        in_flight: Mutex::new(0),
+        cv: Condvar::new(),
+    });
+    {
+        let mut n = gate.in_flight.lock().unwrap();
+        while *n >= 8 {
+            n = gate.cv.wait(n).unwrap();
+        }
+        *n += 1;
+    }
+    let _guard = Guard(gate);
+    extract_shell_image_with_flags(path, sz, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY)
+}
+
+/// Fast-path cached cloud thumbnail lookup (`SIIGBF_INCACHEONLY`); never hits network/cloud RPC.
+pub fn load_cloud_cached_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
+    let sz = target_px.clamp(32, 1280) as i32;
+    extract_shell_image_with_flags(
+        path,
+        sz,
+        SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY,
+    )
+}
+
+/// Priority cloud thumbnail loader for QuickLook / preview pane: bypasses grid throttling.
+pub fn load_cloud_thumbnail_priority(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
+    let sz = target_px.clamp(32, 1280) as i32;
+    load_cloud_cached_thumbnail(path, target_px)
+        .or_else(|| extract_shell_image_with_flags(path, sz, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY))
 }
 
 /// Extracts the crisp Windows file/shortcut/app icon (`SIIGBF_ICONONLY`).
@@ -207,21 +264,29 @@ pub fn render_pdf_page(path: &Path, page_index: u32) -> anyhow::Result<PdfRender
 
 /// Reads Windows Shell media metadata (`System.Media.Duration`, `System.Video.FrameWidth/Height`, etc.).
 pub fn read_media_metadata(path: &Path) -> Option<MediaMeta> {
-    // Fast header probe first for common images
-    if let Some(dims) = lumen_formats::photo_header::probe_image_dims(path) {
-        return Some(MediaMeta {
-            width: dims.width,
-            height: dims.height,
-            duration_ms: 0,
-            fps_milli: 0,
-        });
+    read_media_metadata_safe(path, false)
+}
+
+/// Reads lightweight image/video metadata. For cloud placeholders (`is_cloud == true`),
+/// never opens the file stream and queries `GPS_FASTPROPERTIESONLY` shell properties only.
+pub fn read_media_metadata_safe(path: &Path, is_cloud: bool) -> Option<MediaMeta> {
+    // Fast header probe first for common local images
+    if !is_cloud {
+        if let Some(dims) = lumen_formats::photo_header::probe_image_dims(path) {
+            return Some(MediaMeta {
+                width: dims.width,
+                height: dims.height,
+                duration_ms: 0,
+                fps_milli: 0,
+            });
+        }
     }
 
     ensure_com();
     let w = wide(path);
     unsafe {
         let item: IShellItem2 = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
-        let store: IPropertyStore = item.GetPropertyStore(Default::default()).ok()?;
+        let store: IPropertyStore = item.GetPropertyStore(GPS_FASTPROPERTIESONLY).ok()?;
 
         // PKEY_Media_Duration: {64440490-4C8B-11D1-8B70-080036B11A03}, pid 3 (100ns units)
         let pkey_duration = PROPERTYKEY {
