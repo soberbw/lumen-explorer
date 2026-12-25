@@ -3,6 +3,7 @@ pub mod dedup;
 pub mod drives;
 pub mod foldersize;
 pub mod listing;
+pub mod ole_drag;
 pub mod paths;
 pub mod recycle;
 pub mod shell;

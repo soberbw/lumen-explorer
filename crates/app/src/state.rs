@@ -108,6 +108,7 @@ pub struct ColumnNode {
     pub loading: bool,
     pub error: Option<String>,
     pub selected_path: Option<PathBuf>,
+    pub anchor_idx: Option<usize>,
     pub scroll: UniformListScrollHandle,
     pub generation: u64,
 }
@@ -337,8 +338,16 @@ impl PaneState {
 
     pub fn select_all(&mut self) {
         self.selection.clear();
-        for e in &self.visible_entries {
-            self.selection.insert(e.path.clone());
+        if self.view_mode == ViewMode::Columns {
+            if let Some(col) = self.columns.get(self.active_col) {
+                for e in &col.entries {
+                    self.selection.insert(e.path.clone());
+                }
+            }
+        } else {
+            for e in &self.visible_entries {
+                self.selection.insert(e.path.clone());
+            }
         }
     }
 }
@@ -505,4 +514,90 @@ pub fn build_archive_entries_for_dir(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(dir: &Path, name: &str) -> Entry {
+        Entry {
+            name: Arc::from(name),
+            display_name: None,
+            ext: Arc::from("txt"),
+            path: dir.join(name),
+            kind: EntryKind::File,
+            category: FileCategory::Document,
+            size: 10,
+            modified_ms: 0,
+            created_ms: 0,
+            attrs: 0,
+            media: None,
+            computed_dir_size: None,
+        }
+    }
+
+    #[test]
+    fn select_all_uses_active_column_entries_in_columns_view() {
+        let root = PathBuf::from(r"C:\Root");
+        let sub = PathBuf::from(r"C:\Root\Sub");
+        let settings = AppSettings::default();
+        let mut pane = PaneState::new(Location::Path(root.clone()), &settings);
+        pane.view_mode = ViewMode::Columns;
+        pane.visible_entries = vec![mk_entry(&root, "root.txt")];
+        pane.columns = vec![
+            ColumnNode {
+                dir: root.clone(),
+                entries: vec![mk_entry(&root, "root.txt")],
+                loading: false,
+                error: None,
+                selected_path: Some(sub.clone()),
+                anchor_idx: None,
+                scroll: UniformListScrollHandle::new(),
+                generation: 1,
+            },
+            ColumnNode {
+                dir: sub.clone(),
+                entries: vec![mk_entry(&sub, "a.txt"), mk_entry(&sub, "b.txt")],
+                loading: false,
+                error: None,
+                selected_path: None,
+                anchor_idx: None,
+                scroll: UniformListScrollHandle::new(),
+                generation: 2,
+            },
+        ];
+        pane.active_col = 1;
+
+        pane.select_all();
+        assert_eq!(pane.selection.len(), 2);
+        assert!(pane.selection.contains(&sub.join("a.txt")));
+        assert!(pane.selection.contains(&sub.join("b.txt")));
+        assert!(!pane.selection.contains(&root.join("root.txt")));
+    }
+
+    #[test]
+    fn range_select_and_toggle_select_track_anchor_cleanly() {
+        let dir = PathBuf::from(r"C:\Dir");
+        let settings = AppSettings::default();
+        let mut pane = PaneState::new(Location::Path(dir.clone()), &settings);
+        pane.view_mode = ViewMode::Details;
+        pane.visible_entries = vec![
+            mk_entry(&dir, "0.txt"),
+            mk_entry(&dir, "1.txt"),
+            mk_entry(&dir, "2.txt"),
+            mk_entry(&dir, "3.txt"),
+        ];
+
+        pane.select_single(1);
+        pane.range_select(3);
+        assert_eq!(pane.selection.len(), 3);
+        assert!(pane.selection.contains(&dir.join("1.txt")));
+        assert!(pane.selection.contains(&dir.join("2.txt")));
+        assert!(pane.selection.contains(&dir.join("3.txt")));
+
+        pane.toggle_select(2);
+        assert_eq!(pane.selection.len(), 2);
+        assert!(!pane.selection.contains(&dir.join("2.txt")));
+    }
 }

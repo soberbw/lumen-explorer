@@ -23,6 +23,9 @@ use lumen_platform::clipboard::{copy_text_to_clipboard, read_files_from_clipboar
 use lumen_platform::drives::{DriveKind, eject_drive, list_drives, system_quick_places};
 use lumen_platform::foldersize::{analyze_directory_space, compute_folder_size};
 use lumen_platform::listing::list_dir_batched;
+use lumen_platform::ole_drag::{
+    cursor_outside_window, is_external_drag_active, start_external_file_drag_deferred,
+};
 use lumen_platform::recycle::{
     delete_bin_item_permanently, delete_permanently, empty_recycle_bin, list_recycle_bin_items,
     move_to_recycle_bin, restore_bin_item, restore_fast_recycled,
@@ -92,6 +95,19 @@ pub struct LumenWindow {
     pub shelf_open: bool,
     pub toast: Option<ToastMsg>,
     pub bounds_save_pending: bool,
+    marquee: Option<MarqueeState>,
+    item_mouse_down_consumed: bool,
+}
+
+#[derive(Clone)]
+struct MarqueeState {
+    side: PaneSide,
+    view_mode: ViewMode,
+    col_idx: Option<usize>,
+    pane_content_w: f32,
+    anchor: gpui::Point<gpui::Pixels>,
+    current: gpui::Point<gpui::Pixels>,
+    base_selection: HashSet<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -363,6 +379,8 @@ impl LumenWindow {
             shelf_open: true,
             toast: None,
             bounds_save_pending: false,
+            marquee: None,
+            item_mouse_down_consumed: false,
         };
 
         win.apply_theme_and_scale(window);
@@ -1398,6 +1416,7 @@ impl LumenWindow {
                     loading: pane.loading,
                     error: pane.error.clone(),
                     selected_path: None,
+                    anchor_idx: None,
                     scroll: gpui::UniformListScrollHandle::new(),
                     generation: 1,
                 }];
@@ -1414,6 +1433,18 @@ impl LumenWindow {
         side: PaneSide,
         col_idx: usize,
         item_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_column_entry_mod(side, col_idx, item_idx, false, false, cx);
+    }
+
+    fn select_column_entry_mod(
+        &mut self,
+        side: PaneSide,
+        col_idx: usize,
+        item_idx: usize,
+        shift: bool,
+        ctrl: bool,
         cx: &mut Context<Self>,
     ) {
         let tab_idx = self.active_tab;
@@ -1440,11 +1471,70 @@ impl LumenWindow {
             return;
         };
 
+        let same_col = pane.active_col == col_idx;
         pane.active_col = col_idx;
-        pane.columns[col_idx].selected_path = Some(entry.path.clone());
         pane.columns[col_idx]
             .scroll
             .scroll_to_item(item_idx, ScrollStrategy::Top);
+
+        if shift {
+            let max_idx = pane.columns[col_idx].entries.len().saturating_sub(1);
+            let anchor = if same_col {
+                pane.columns[col_idx].anchor_idx.unwrap_or(item_idx).min(max_idx)
+            } else {
+                0
+            };
+            let lo = anchor.min(item_idx);
+            let hi = anchor.max(item_idx).min(max_idx);
+            pane.selection.clear();
+            for i in lo..=hi {
+                if let Some(e) = pane.columns[col_idx].entries.get(i) {
+                    pane.selection.insert(e.path.clone());
+                }
+            }
+            if !same_col {
+                pane.columns[col_idx].anchor_idx = Some(anchor);
+            } else if pane.columns[col_idx].anchor_idx.is_none() {
+                pane.columns[col_idx].anchor_idx = Some(anchor);
+            }
+            pane.columns[col_idx].selected_path = Some(entry.path.clone());
+            pane.columns.truncate(col_idx + 1);
+            self.trigger_preview_load(Some(entry), 0, cx);
+            cx.notify();
+            return;
+        }
+
+        if ctrl {
+            if !same_col {
+                pane.selection.clear();
+            }
+            if !pane.selection.remove(&entry.path) {
+                pane.selection.insert(entry.path.clone());
+            }
+            pane.columns[col_idx].anchor_idx = Some(item_idx);
+            pane.columns[col_idx].selected_path = if pane.selection.contains(&entry.path) {
+                Some(entry.path.clone())
+            } else {
+                pane.columns[col_idx]
+                    .entries
+                    .iter()
+                    .find(|e| pane.selection.contains(&e.path))
+                    .map(|e| e.path.clone())
+            };
+            pane.columns.truncate(col_idx + 1);
+            let focus = pane
+                .columns
+                .get(col_idx)
+                .and_then(|c| c.selected_path.as_ref())
+                .and_then(|sp| pane.columns[col_idx].entries.iter().find(|e| &e.path == sp))
+                .cloned();
+            self.trigger_preview_load(focus, 0, cx);
+            cx.notify();
+            return;
+        }
+
+        pane.columns[col_idx].selected_path = Some(entry.path.clone());
+        pane.columns[col_idx].anchor_idx = Some(item_idx);
         pane.columns.truncate(col_idx + 1);
         pane.selection.clear();
         pane.selection.insert(entry.path.clone());
@@ -1461,6 +1551,7 @@ impl LumenWindow {
                 loading: true,
                 error: None,
                 selected_path: None,
+                anchor_idx: None,
                 scroll: gpui::UniformListScrollHandle::new(),
                 generation: child_gen,
             });
@@ -1532,7 +1623,7 @@ impl LumenWindow {
         }
     }
 
-    fn step_column_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn step_column_cursor(&mut self, delta: isize, shift: bool, cx: &mut Context<Self>) {
         let side = self.active_tab_ref().active_side;
         let col_idx = self.active_pane().active_col;
         let Some(col) = self.active_pane().columns.get(col_idx) else {
@@ -1549,7 +1640,280 @@ impl LumenWindow {
             Some(i) => (i as isize + delta).clamp(0, (col.entries.len() - 1) as isize) as usize,
             None => 0,
         };
-        self.select_column_entry(side, col_idx, next_idx, cx);
+        self.select_column_entry_mod(side, col_idx, next_idx, shift, false, cx);
+    }
+
+    fn handle_entry_mouse_down(
+        &mut self,
+        side: PaneSide,
+        col_idx: Option<usize>,
+        item_idx: usize,
+        entry: &Entry,
+        click_count: usize,
+        shift: bool,
+        ctrl: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.item_mouse_down_consumed = true;
+        self.context_menu = None;
+        self.active_tab_mut().active_side = side;
+
+        if click_count >= 2 {
+            self.open_entry(entry, cx);
+            return;
+        }
+
+        let already_multi = !shift
+            && !ctrl
+            && self.active_pane().selection.len() > 1
+            && self.active_pane().selection.contains(&entry.path);
+
+        if let Some(ci) = col_idx {
+            if already_multi {
+                let pane = self.active_pane_mut();
+                pane.active_col = ci;
+                if let Some(col) = pane.columns.get_mut(ci) {
+                    col.selected_path = Some(entry.path.clone());
+                }
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            } else {
+                self.select_column_entry_mod(side, ci, item_idx, shift, ctrl, cx);
+                self.focus_handle.focus(window, cx);
+            }
+            return;
+        }
+
+        if already_multi {
+            self.active_pane_mut().cursor_idx = Some(item_idx);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        if shift {
+            self.active_pane_mut().range_select(item_idx);
+        } else if ctrl {
+            self.active_pane_mut().toggle_select(item_idx);
+        } else {
+            self.active_pane_mut().select_single(item_idx);
+        }
+        self.focus_handle.focus(window, cx);
+        self.update_preview_for_selection(cx);
+        cx.notify();
+    }
+
+    fn handle_entry_click_collapse(
+        &mut self,
+        side: PaneSide,
+        col_idx: Option<usize>,
+        item_idx: usize,
+        path: &Path,
+        shift: bool,
+        ctrl: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if shift || ctrl {
+            return;
+        }
+        self.active_tab_mut().active_side = side;
+        let should_collapse = self.active_pane().selection.len() > 1
+            && self.active_pane().selection.contains(path);
+        if !should_collapse {
+            return;
+        }
+        if let Some(ci) = col_idx {
+            self.select_column_entry_mod(side, ci, item_idx, false, false, cx);
+        } else {
+            self.active_pane_mut().select_single(item_idx);
+            self.update_preview_for_selection(cx);
+            cx.notify();
+        }
+    }
+
+    fn begin_marquee(
+        &mut self,
+        side: PaneSide,
+        view_mode: ViewMode,
+        col_idx: Option<usize>,
+        pane_content_w: f32,
+        pos: gpui::Point<gpui::Pixels>,
+        shift: bool,
+        ctrl: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if std::mem::take(&mut self.item_mouse_down_consumed) {
+            return;
+        }
+        self.context_menu = None;
+        self.active_tab_mut().active_side = side;
+        if let Some(ci) = col_idx {
+            let pane = self.active_pane_mut();
+            pane.active_col = ci;
+            pane.columns.truncate(ci + 1);
+            if !shift && !ctrl {
+                if let Some(col) = pane.columns.get_mut(ci) {
+                    col.selected_path = None;
+                    col.anchor_idx = None;
+                }
+            }
+        }
+        let base_selection = if shift || ctrl {
+            self.active_pane().selection.clone()
+        } else {
+            self.active_pane_mut().selection.clear();
+            self.active_pane_mut().cursor_idx = None;
+            HashSet::new()
+        };
+        self.marquee = Some(MarqueeState {
+            side,
+            view_mode,
+            col_idx,
+            pane_content_w,
+            anchor: pos,
+            current: pos,
+            base_selection,
+        });
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn update_marquee_selection(&mut self, pos: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(ref mut mq_ref) = self.marquee else {
+            return;
+        };
+        mq_ref.current = pos;
+        let mq = mq_ref.clone();
+
+        let x0 = mq.anchor.x.min(mq.current.x);
+        let y0 = mq.anchor.y.min(mq.current.y);
+        let x1 = mq.anchor.x.max(mq.current.x);
+        let y1 = mq.anchor.y.max(mq.current.y);
+        if (x1 - x0) < px(3.0) && (y1 - y0) < px(3.0) {
+            return;
+        }
+
+        let overlaps = |ax0: gpui::Pixels, ay0: gpui::Pixels, ax1: gpui::Pixels, ay1: gpui::Pixels| -> bool {
+            ax0 <= x1 && ax1 >= x0 && ay0 <= y1 && ay1 >= y0
+        };
+
+        let row_h_details = scaled_px(self.services.settings.density.row_height());
+        let row_h_col = scaled_px(28.0);
+        let active_tab = self.active_tab;
+        let pane = match mq.side {
+            PaneSide::Right => match self.tabs[active_tab].right.as_mut() {
+                Some(r) => r,
+                None => return,
+            },
+            PaneSide::Left => &mut self.tabs[active_tab].left,
+        };
+
+        let mut hits: Vec<(usize, PathBuf)> = Vec::new();
+        match mq.view_mode {
+            ViewMode::Grid => {
+                let count = pane.visible_entries.len().min(400);
+                for idx in 0..count {
+                    if let Some(b) = pane.grid_scroll.bounds_for_item(idx) {
+                        if overlaps(
+                            b.origin.x,
+                            b.origin.y,
+                            b.origin.x + b.size.width,
+                            b.origin.y + b.size.height,
+                        ) {
+                            hits.push((idx, pane.visible_entries[idx].path.clone()));
+                        }
+                    }
+                }
+            }
+            ViewMode::Details => {
+                let (bounds, offset) = {
+                    let guard = pane.list_scroll.0.borrow();
+                    (guard.base_handle.bounds(), guard.base_handle.offset())
+                };
+                if x0 <= bounds.origin.x + bounds.size.width && x1 >= bounds.origin.x {
+                    for (idx, e) in pane.visible_entries.iter().enumerate() {
+                        let ry0 = bounds.origin.y + offset.y + row_h_details * idx as f32;
+                        let ry1 = ry0 + row_h_details;
+                        if ry0 <= y1 && ry1 >= y0 {
+                            hits.push((idx, e.path.clone()));
+                        }
+                    }
+                }
+            }
+            ViewMode::Columns => {
+                let ci = mq.col_idx.unwrap_or(pane.active_col);
+                if let Some(col) = pane.columns.get(ci) {
+                    let (bounds, offset) = {
+                        let guard = col.scroll.0.borrow();
+                        (guard.base_handle.bounds(), guard.base_handle.offset())
+                    };
+                    if x0 <= bounds.origin.x + bounds.size.width && x1 >= bounds.origin.x {
+                        for (idx, e) in col.entries.iter().enumerate() {
+                            let ry0 = bounds.origin.y + offset.y + row_h_col * idx as f32;
+                            let ry1 = ry0 + row_h_col;
+                            if ry0 <= y1 && ry1 >= y0 {
+                                hits.push((idx, e.path.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            ViewMode::PhotoWall => {
+                let media_items: Vec<(usize, &Entry)> = pane
+                    .visible_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| !e.is_dir() && matches!(e.category, FileCategory::Image | FileCategory::Video))
+                    .take(240)
+                    .collect();
+                let has_other = pane
+                    .visible_entries
+                    .iter()
+                    .any(|e| e.is_dir() || !matches!(e.category, FileCategory::Image | FileCategory::Video));
+                let other_off = usize::from(has_other);
+                let aspects: Vec<f32> = media_items
+                    .iter()
+                    .map(|(_, e)| e.media.and_then(|m| m.aspect_ratio()).unwrap_or(1.333))
+                    .collect();
+                let target_w = (mq.pane_content_w - 28.0).max(260.0);
+                let rows = justify_photo_rows(&aspects, target_w, 176.0, 8.0);
+                for (r_idx, row) in rows.iter().enumerate() {
+                    let Some(rb) = pane.grid_scroll.bounds_for_item(other_off + r_idx) else {
+                        continue;
+                    };
+                    if rb.origin.y > y1 || rb.origin.y + rb.size.height < y0 {
+                        continue;
+                    }
+                    let mut cur_x = rb.origin.x;
+                    for (k, mi) in (row.start..row.end).enumerate() {
+                        let w_px = px(row.item_widths[k]);
+                        if cur_x <= x1 && cur_x + w_px >= x0 {
+                            let (orig_idx, e) = media_items[mi];
+                            hits.push((orig_idx, e.path.clone()));
+                        }
+                        cur_x += w_px + px(8.0);
+                    }
+                }
+            }
+        }
+
+        pane.selection = mq.base_selection;
+        for (_, p) in &hits {
+            pane.selection.insert(p.clone());
+        }
+        if let Some((last_idx, last_p)) = hits.last() {
+            pane.cursor_idx = Some(*last_idx);
+            if mq.view_mode == ViewMode::Columns {
+                let ci = mq.col_idx.unwrap_or(pane.active_col);
+                if let Some(col) = pane.columns.get_mut(ci) {
+                    col.selected_path = Some(last_p.clone());
+                    col.anchor_idx = hits.first().map(|(i, _)| *i);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn step_column_depth(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -2998,14 +3362,14 @@ impl LumenWindow {
             }
             "up" => {
                 if self.active_pane().view_mode == ViewMode::Columns {
-                    self.step_column_cursor(-1, cx);
+                    self.step_column_cursor(-1, mods.shift, cx);
                 } else {
                     self.move_list_cursor(-1, mods.shift, cx);
                 }
             }
             "down" => {
                 if self.active_pane().view_mode == ViewMode::Columns {
-                    self.step_column_cursor(1, cx);
+                    self.step_column_cursor(1, mods.shift, cx);
                 } else {
                     self.move_list_cursor(1, mods.shift, cx);
                 }
@@ -4423,9 +4787,11 @@ impl LumenWindow {
 
                         let e_click = e.clone();
                         let e_rclick = e.clone();
+                        let e_coll_p = e.path.clone();
                         let drag_paths = drag_paths_for(&e.path, selection_arc.as_ref());
                         let thumb = thumbs_snap.get(&e.path).cloned();
                         let ent_l = ent_handle.clone();
+                        let ent_c = ent_handle.clone();
                         let ent_r = ent_handle.clone();
 
                         div()
@@ -4451,22 +4817,30 @@ impl LumenWindow {
                             )
                             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                 ent_l.update(cx, |this, cx| {
-                                    this.context_menu = None;
-                                    this.active_tab_mut().active_side = side;
-                                    if ev.click_count >= 2 {
-                                        this.open_entry(&e_click, cx);
-                                    } else {
-                                        if ev.modifiers.shift {
-                                            this.active_pane_mut().range_select(idx);
-                                        } else if ev.modifiers.control {
-                                            this.active_pane_mut().toggle_select(idx);
-                                        } else {
-                                            this.active_pane_mut().select_single(idx);
-                                        }
-                                        this.focus_handle.focus(window, cx);
-                                        this.update_preview_for_selection(cx);
-                                    }
-                                    cx.notify();
+                                    this.handle_entry_mouse_down(
+                                        side,
+                                        None,
+                                        idx,
+                                        &e_click,
+                                        ev.click_count,
+                                        ev.modifiers.shift,
+                                        ev.modifiers.control,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .on_click(move |ev, _w, cx| {
+                                ent_c.update(cx, |this, cx| {
+                                    this.handle_entry_click_collapse(
+                                        side,
+                                        None,
+                                        idx,
+                                        &e_coll_p,
+                                        ev.modifiers().shift,
+                                        ev.modifiers().control,
+                                        cx,
+                                    );
                                 });
                             })
                             .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
@@ -4612,6 +4986,19 @@ impl LumenWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        this.begin_marquee(
+                            side,
+                            ViewMode::Details,
+                            None,
+                            pane_content_w,
+                            ev.position,
+                            ev.modifiers.shift,
+                            ev.modifiers.control,
+                            window,
+                            cx,
+                        );
+                    }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                         this.active_tab_mut().active_side = side;
                         let dir_path = this.active_pane().location.as_path().cloned();
@@ -4645,6 +5032,19 @@ impl LumenWindow {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&scroll)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                this.begin_marquee(
+                    side,
+                    ViewMode::Grid,
+                    None,
+                    0.0,
+                    ev.position,
+                    ev.modifiers.shift,
+                    ev.modifiers.control,
+                    window,
+                    cx,
+                );
+            }))
             .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
                 if ev.modifiers.control {
                     let dy: f32 = ev.delta.pixel_delta(px(24.0)).y.into();
@@ -4666,6 +5066,7 @@ impl LumenWindow {
                 let selected = selection.contains(&e.path);
                 let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
                 let e_click = e.clone();
+                let e_coll_p = e.path.clone();
                 let drag_paths = drag_paths_for(&e.path, selection);
                 let pal_drag = *pal;
                 let hover = pal.wash;
@@ -4689,22 +5090,28 @@ impl LumenWindow {
                         move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
                     )
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                        this.context_menu = None;
-                        this.active_tab_mut().active_side = side;
-                        if ev.click_count >= 2 {
-                            this.open_entry(&e_click, cx);
-                        } else {
-                            if ev.modifiers.shift {
-                                this.active_pane_mut().range_select(idx);
-                            } else if ev.modifiers.control {
-                                this.active_pane_mut().toggle_select(idx);
-                            } else {
-                                this.active_pane_mut().select_single(idx);
-                            }
-                            this.focus_handle.focus(window, cx);
-                            this.update_preview_for_selection(cx);
-                        }
-                        cx.notify();
+                        this.handle_entry_mouse_down(
+                            side,
+                            None,
+                            idx,
+                            &e_click,
+                            ev.click_count,
+                            ev.modifiers.shift,
+                            ev.modifiers.control,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
+                        this.handle_entry_click_collapse(
+                            side,
+                            None,
+                            idx,
+                            &e_coll_p,
+                            ev.modifiers().shift,
+                            ev.modifiers().control,
+                            cx,
+                        );
                     }))
                     .child(
                         div()
@@ -4782,6 +5189,19 @@ impl LumenWindow {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&scroll)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                this.begin_marquee(
+                    side,
+                    ViewMode::PhotoWall,
+                    None,
+                    pane_content_w,
+                    ev.position,
+                    ev.modifiers.shift,
+                    ev.modifiers.control,
+                    window,
+                    cx,
+                );
+            }))
             .p(scaled_px(12.0))
             .flex()
             .flex_col()
@@ -4796,6 +5216,7 @@ impl LumenWindow {
                         .children(other_items.into_iter().map(|(orig_idx, e)| {
                             let selected = selection.contains(&e.path);
                             let e_click = e.clone();
+                            let e_coll_p = e.path.clone();
                             let drag_paths = drag_paths_for(&e.path, selection);
                             let pal_drag = *pal;
                             div()
@@ -4816,15 +5237,28 @@ impl LumenWindow {
                                     move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
                                 )
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                                    this.active_tab_mut().active_side = side;
-                                    if ev.click_count >= 2 {
-                                        this.open_entry(&e_click, cx);
-                                    } else {
-                                        this.active_pane_mut().select_single(orig_idx);
-                                        this.focus_handle.focus(window, cx);
-                                        this.update_preview_for_selection(cx);
-                                    }
-                                    cx.notify();
+                                    this.handle_entry_mouse_down(
+                                        side,
+                                        None,
+                                        orig_idx,
+                                        &e_click,
+                                        ev.click_count,
+                                        ev.modifiers.shift,
+                                        ev.modifiers.control,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
+                                    this.handle_entry_click_collapse(
+                                        side,
+                                        None,
+                                        orig_idx,
+                                        &e_coll_p,
+                                        ev.modifiers().shift,
+                                        ev.modifiers().control,
+                                        cx,
+                                    );
                                 }))
                                 .child(div().text_size(scaled_px(12.0)).text_color(pal.category_color(e.category)).child(pal.category_glyph(e.category)))
                                 .child(div().text_size(scaled_px(12.0)).text_color(pal.text).whitespace_nowrap().child(e.name.to_string()))
@@ -4843,6 +5277,7 @@ impl LumenWindow {
                         let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
                         let dur = e.media.map(|m| m.duration_ms).filter(|&d| d > 0);
                         let e_click = e.clone();
+                        let e_coll_p = e.path.clone();
                         let drag_paths = drag_paths_for(&e.path, selection);
                         let pal_drag = *pal;
 
@@ -4862,21 +5297,28 @@ impl LumenWindow {
                                 move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
                             )
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                                this.active_tab_mut().active_side = side;
-                                if ev.click_count >= 2 {
-                                    this.open_entry(&e_click, cx);
-                                } else {
-                                    if ev.modifiers.shift {
-                                        this.active_pane_mut().range_select(orig_idx);
-                                    } else if ev.modifiers.control {
-                                        this.active_pane_mut().toggle_select(orig_idx);
-                                    } else {
-                                        this.active_pane_mut().select_single(orig_idx);
-                                    }
-                                    this.focus_handle.focus(window, cx);
-                                    this.update_preview_for_selection(cx);
-                                }
-                                cx.notify();
+                                this.handle_entry_mouse_down(
+                                    side,
+                                    None,
+                                    orig_idx,
+                                    &e_click,
+                                    ev.click_count,
+                                    ev.modifiers.shift,
+                                    ev.modifiers.control,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
+                                this.handle_entry_click_collapse(
+                                    side,
+                                    None,
+                                    orig_idx,
+                                    &e_coll_p,
+                                    ev.modifiers().shift,
+                                    ev.modifiers().control,
+                                    cx,
+                                );
                             }))
                             .child(if let Some(ri) = thumb {
                                 img(gpui::ImageSource::Render(ri))
@@ -5003,10 +5445,12 @@ impl LumenWindow {
                                         pal_copy.surface
                                     };
                                     let e_click = e.clone();
+                                    let e_coll_p = e.path.clone();
                                     let e_rclick = e.clone();
                                     let drag_paths = drag_paths_for(&e.path, selection_arc.as_ref());
                                     let thumb = thumbs_col.get(&e.path).cloned();
                                     let ent_l = ent_handle.clone();
+                                    let ent_c = ent_handle.clone();
                                     let ent_r = ent_handle.clone();
 
                                     div()
@@ -5028,25 +5472,46 @@ impl LumenWindow {
                                         )
                                         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                             ent_l.update(cx, |this, cx| {
-                                                this.context_menu = None;
-                                                if ev.click_count >= 2 {
-                                                    this.open_entry(&e_click, cx);
-                                                } else {
-                                                    this.select_column_entry(side, col_idx, idx, cx);
-                                                    this.focus_handle.focus(window, cx);
-                                                }
+                                                this.handle_entry_mouse_down(
+                                                    side,
+                                                    Some(col_idx),
+                                                    idx,
+                                                    &e_click,
+                                                    ev.click_count,
+                                                    ev.modifiers.shift,
+                                                    ev.modifiers.control,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .on_click(move |ev, _w, cx| {
+                                            ent_c.update(cx, |this, cx| {
+                                                this.handle_entry_click_collapse(
+                                                    side,
+                                                    Some(col_idx),
+                                                    idx,
+                                                    &e_coll_p,
+                                                    ev.modifiers().shift,
+                                                    ev.modifiers().control,
+                                                    cx,
+                                                );
                                             });
                                         })
                                         .on_mouse_down(MouseButton::Right, move |ev, _w, cx| {
                                             cx.stop_propagation();
                                             let pos = ev.position;
                                             ent_r.update(cx, |this, cx| {
-                                                this.select_column_entry(side, col_idx, idx, cx);
+                                                this.item_mouse_down_consumed = true;
+                                                if !this.active_pane().selection.contains(&e_rclick.path) {
+                                                    this.select_column_entry(side, col_idx, idx, cx);
+                                                }
                                                 let dir_path = Some(e_rclick.path.parent().map(PathBuf::from).unwrap_or_default());
+                                                let sel = this.active_pane().selected_entries();
                                                 this.context_menu = Some(ContextMenuState {
                                                     x: pos.x.into(),
                                                     y: pos.y.into(),
-                                                    target_entries: vec![e_rclick.clone()],
+                                                    target_entries: if sel.is_empty() { vec![e_rclick.clone()] } else { sel },
                                                     dir_path,
                                                     is_recycle_bin: false,
                                                 });
@@ -5159,6 +5624,19 @@ impl LumenWindow {
                             .flex_1()
                             .min_h_0()
                             .p(scaled_px(4.0))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                this.begin_marquee(
+                                    side,
+                                    ViewMode::Columns,
+                                    Some(col_idx),
+                                    0.0,
+                                    ev.position,
+                                    ev.modifiers.shift,
+                                    ev.modifiers.control,
+                                    window,
+                                    cx,
+                                );
+                            }))
                             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                 this.active_tab_mut().active_side = side;
                                 this.active_pane_mut().active_col = col_idx;
@@ -6089,6 +6567,28 @@ impl gpui::Render for LumenWindow {
                 .child(t.text.clone())
         });
 
+        let marquee_el = self.marquee.as_ref().and_then(|mq| {
+            let x0 = mq.anchor.x.min(mq.current.x);
+            let y0 = mq.anchor.y.min(mq.current.y);
+            let x1 = mq.anchor.x.max(mq.current.x);
+            let y1 = mq.anchor.y.max(mq.current.y);
+            if (x1 - x0) < px(3.0) && (y1 - y0) < px(3.0) {
+                return None;
+            }
+            Some(
+                div()
+                    .absolute()
+                    .left(x0)
+                    .top(y0)
+                    .w(x1 - x0)
+                    .h(y1 - y0)
+                    .bg(pal.accent.opacity(0.14))
+                    .border_1()
+                    .border_color(pal.accent)
+                    .rounded(px(2.0)),
+            )
+        });
+
         div()
             .id("lumen-root")
             .track_focus(&self.focus_handle)
@@ -6100,6 +6600,38 @@ impl gpui::Render for LumenWindow {
             .text_color(pal.text)
             .font_family(UI_FONT)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_drag_move::<DraggedPaths>(cx.listener(|_this, ev: &gpui::DragMoveEvent<DraggedPaths>, window, cx| {
+                if is_external_drag_active() {
+                    return;
+                }
+                let pos = ev.event.position;
+                let vp = window.viewport_size();
+                let hwnd = window_hwnd(window);
+                let outside_vp = pos.x < px(0.0) || pos.y < px(0.0) || pos.x >= vp.width || pos.y >= vp.height;
+                if outside_vp || cursor_outside_window(hwnd) {
+                    let paths: Vec<PathBuf> = ev
+                        .drag(cx)
+                        .paths
+                        .iter()
+                        .filter(|p| p.exists())
+                        .cloned()
+                        .collect();
+                    if !paths.is_empty() {
+                        start_external_file_drag_deferred(hwnd, paths);
+                    }
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if this.marquee.is_some() {
+                    this.update_marquee_selection(ev.position, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.marquee.take().is_some() {
+                    this.update_preview_for_selection(cx);
+                    cx.notify();
+                }
+            }))
             .child(top_tabs)
             .child(toolbar)
             .child(
@@ -6114,6 +6646,7 @@ impl gpui::Render for LumenWindow {
                     .when_some(preview_panel, |d, pp| d.child(pp)),
             )
             .child(status_bar)
+            .when_some(marquee_el, |d, me| d.child(me))
             .when_some(tools_menu, |d, tm| d.child(tm))
             .when_some(ctx_menu, |d, cm| d.child(cm))
             .when_some(modal, |d, m| d.child(m))
