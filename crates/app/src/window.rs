@@ -5751,7 +5751,11 @@ impl LumenWindow {
                     .rounded(scaled_px(8.0))
                     .bg(if selected { pal.selection } else { pal.surface })
                     .border_1()
-                    .border_color(if selected { pal.selection_border } else { pal.line })
+                    .border_color(if selected {
+                        pal.selection_border
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .flex()
                     .flex_col()
                     .items_center()
@@ -5807,7 +5811,6 @@ impl LumenWindow {
                             .w(scaled_px(tile_sz - 16.0))
                             .h(scaled_px((tile_sz - 16.0) * 0.78))
                             .rounded(scaled_px(6.0))
-                            .bg(pal.input_bg)
                             .overflow_hidden()
                             .flex()
                             .items_center()
@@ -5819,7 +5822,7 @@ impl LumenWindow {
                                     .into_any_element()
                             } else {
                                 div()
-                                    .text_size(scaled_px(26.0))
+                                    .text_size(scaled_px(36.0))
                                     .text_color(pal.category_color(e.category))
                                     .child(pal.category_glyph(e.category))
                                     .into_any_element()
@@ -6154,7 +6157,6 @@ impl LumenWindow {
                                     .w(scaled_px(68.0))
                                     .h(scaled_px(60.0))
                                     .rounded(scaled_px(5.0))
-                                    .bg(pal.input_bg)
                                     .overflow_hidden()
                                     .flex()
                                     .items_center()

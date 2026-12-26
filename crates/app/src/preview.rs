@@ -243,14 +243,13 @@ fn preview_image_box(
     ri: Arc<RenderImage>,
     box_h: gpui::Pixels,
     pad: gpui::Pixels,
-    pal: &ThemePalette,
+    _pal: &ThemePalette,
 ) -> gpui::AnyElement {
     div()
         .w_full()
         .h(box_h)
         .p(pad)
         .rounded(scaled_px(8.0))
-        .bg(pal.input_bg)
         .flex()
         .items_center()
         .justify_center()
