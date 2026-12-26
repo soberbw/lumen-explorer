@@ -1602,14 +1602,9 @@ pub fn render_active_dialog(
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .overflow_hidden()
                                 .text_size(scaled_px(11.0))
                                 .text_color(pal.text_subtle)
-                                .truncate()
-                                .child(format!(
-                                    "字体：HarmonyOS Sans SC · 配置：{}",
-                                    crate::settings::AppSettings::file_path().to_string_lossy()
-                                )),
+                                .child("详细属性与校验：Alt+Enter · 按 Esc 关闭设置"),
                         )
                         .child(
                             div()
@@ -1701,7 +1696,7 @@ pub fn render_active_dialog(
                                 .child(title),
                         )
                         .child(
-                            lumen_ui::icon_btn("dlg-close", "✕", false, false, pal).on_click(
+                            lumen_ui::icon_svg_btn("dlg-close", lumen_ui::UiIcon::Close, 14.0, false, false, pal).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.dialog = None;
                                     cx.notify();

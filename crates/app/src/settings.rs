@@ -118,7 +118,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         let favs = system_quick_places()
             .into_iter()
-            .take(4)
+            .take(6)
             .map(|p| FavoriteItem {
                 name: p.name.to_owned(),
                 path: p.path,

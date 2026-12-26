@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::{
     App, IntoElement, ObjectFit, ParentElement, RenderImage, Styled, Window, div, img, prelude::*,
 };
-use lumen_core::format::{format_attrs, format_duration_ms, format_exact_bytes, format_size, format_timestamp_full_ms};
+use lumen_core::format::{format_duration_ms, format_exact_bytes, format_size, format_timestamp_full_ms};
 use lumen_core::{Entry, FileCategory};
 use lumen_formats::archive::ArchiveEntryInfo;
 use lumen_formats::highlight::{HighlightedLine, highlight_code};
@@ -272,8 +272,8 @@ pub fn render_preview_body(
     on_open_external: Option<Box<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
 ) -> gpui::AnyElement {
     let Some(ref entry) = state.target else {
-        return lumen_ui::empty_state(
-            "👁",
+        return lumen_ui::empty_state_svg(
+            lumen_ui::UiIcon::Eye,
             "未选择项目",
             "点击文件可查看详情与预览，按空格全屏快览",
             None,
@@ -597,13 +597,10 @@ pub fn render_preview_body(
                     .map(format_size)
                     .unwrap_or_else(|| "文件夹".to_owned())
             } else {
-                format!("{} ({})", format_size(entry.size), format_exact_bytes(entry.size))
+                format_size(entry.size)
             },
         ),
         ("修改时间", format_timestamp_full_ms(entry.modified_ms)),
-        ("创建时间", format_timestamp_full_ms(entry.created_ms)),
-        ("属性", format_attrs(entry.attrs)),
-        ("位置", entry.path.parent().map_or_else(String::new, |p| p.to_string_lossy().into_owned())),
     ];
     if let Some(m) = entry.media {
         if m.width > 0 && m.height > 0 {
@@ -664,6 +661,7 @@ pub fn render_preview_body(
                             div()
                                 .min_w_0()
                                 .flex_1()
+                                .font_features(lumen_ui::ui_font_features())
                                 .text_color(pal.text_muted)
                                 .child(v),
                         )

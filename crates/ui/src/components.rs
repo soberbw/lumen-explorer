@@ -3,6 +3,7 @@ use gpui::{
     Stateful, Styled, Window, div, prelude::*,
 };
 
+use crate::icons::{UiIcon, ui_icon};
 use crate::theme::{FW_MEDIUM, ThemePalette, scaled_px};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +49,15 @@ pub fn action_button(
         .child(label);
 
     if !disabled {
-        btn = btn.cursor_pointer().hover(move |s| s.bg(hover_bg));
+        let press_bg = match tone {
+            ButtonTone::Primary => pal.accent_hover,
+            ButtonTone::Danger => pal.danger,
+            _ => pal.wash_strong,
+        };
+        btn = btn
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(press_bg).opacity(0.86));
     }
     btn
 }
@@ -88,7 +97,51 @@ pub fn icon_btn(
 
     if !disabled {
         let hover = pal.wash;
-        btn = btn.cursor_pointer().hover(move |s| s.bg(hover));
+        let press = pal.wash_strong;
+        btn = btn
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press).opacity(0.85));
+    }
+    btn
+}
+
+pub fn icon_svg_btn(
+    id: impl Into<ElementId>,
+    icon: UiIcon,
+    icon_px: f32,
+    active: bool,
+    disabled: bool,
+    pal: &ThemePalette,
+) -> Stateful<Div> {
+    let bg = if active { pal.wash_strong } else { pal.surface.opacity(0.0) };
+    let fg = if disabled {
+        pal.text_disabled
+    } else if active {
+        pal.accent
+    } else {
+        pal.text_muted
+    };
+
+    let mut btn = div()
+        .id(id)
+        .h(scaled_px(28.0))
+        .w(scaled_px(28.0))
+        .rounded(scaled_px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .bg(bg)
+        .child(ui_icon(icon, icon_px, fg));
+
+    if !disabled {
+        let hover = pal.wash;
+        let press = pal.wash_strong;
+        btn = btn
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .active(move |s| s.bg(press).opacity(0.85));
     }
     btn
 }
@@ -104,6 +157,7 @@ pub fn toolbar_chip(
     let fg = if active { pal.accent } else { pal.text_muted };
     let border = if active { pal.selection_border } else { pal.line };
     let hover = pal.wash;
+    let press = pal.wash_strong;
 
     div()
         .id(id)
@@ -123,6 +177,7 @@ pub fn toolbar_chip(
         .border_color(border)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press).opacity(0.86))
         .child(label)
 }
 
@@ -145,6 +200,7 @@ pub fn switch_control(
         .when(!on, |d| d.justify_start())
         .bg(track_bg)
         .cursor_pointer()
+        .active(|s| s.opacity(0.84))
         .child(
             div()
                 .w(scaled_px(16.0))
@@ -185,6 +241,40 @@ pub fn empty_state(
                 .text_color(pal.text_subtle)
                 .child(icon),
         )
+        .child(
+            div()
+                .text_size(scaled_px(15.0))
+                .font_weight(FW_MEDIUM)
+                .text_color(pal.text_muted)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(scaled_px(12.0))
+                .text_color(pal.text_subtle)
+                .child(subtitle),
+        )
+        .when_some(action, |d, el| d.child(div().pt(scaled_px(6.0)).child(el)))
+}
+
+pub fn empty_state_svg(
+    icon: UiIcon,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    action: Option<AnyElement>,
+    pal: &ThemePalette,
+) -> Div {
+    let title: SharedString = title.into();
+    let subtitle: SharedString = subtitle.into();
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(scaled_px(8.0))
+        .p(scaled_px(24.0))
+        .child(ui_icon(icon, 28.0, pal.text_subtle))
         .child(
             div()
                 .text_size(scaled_px(15.0))

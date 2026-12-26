@@ -19,7 +19,7 @@ use lumen_core::workspace::{FavoriteItem, FolderViewPref, SavedTab, SavedWorkspa
 use lumen_core::{AspectFilter, ColorTag, Entry, FileCategory, SortDir, SortKey, ViewMode};
 use lumen_index::SearchQuery;
 use lumen_platform::clipboard::{copy_text_to_clipboard, read_files_from_clipboard, write_files_to_clipboard};
-use lumen_platform::drives::{DriveKind, eject_drive, list_drives, system_quick_places};
+use lumen_platform::drives::{DriveKind, eject_drive, list_drives};
 use lumen_platform::foldersize::{analyze_directory_space, compute_folder_size};
 use lumen_platform::listing::{entry_from_path, list_dir_batched};
 use lumen_platform::ole_drag::{
@@ -45,7 +45,10 @@ use lumen_platform::transfer::{
 use lumen_ui::theme::{
     FW_MEDIUM, FW_SEMIBOLD, ThemePalette, UI_FONT, hex, scaled_px, set_dark_active, set_scale_pct,
 };
-use lumen_ui::{ButtonTone, TextField, action_button, empty_state, hairline_h, hairline_v, icon_btn, toolbar_chip};
+use lumen_ui::{
+    ButtonTone, TextField, UiIcon, action_button, empty_state, hairline_h, hairline_v, icon_btn,
+    icon_svg_btn, toolbar_chip, ui_font_features, ui_icon,
+};
 use raw_window_handle::HasWindowHandle;
 use sha2::{Digest, Sha256};
 
@@ -4058,10 +4061,8 @@ impl LumenWindow {
                 .items_center()
                 .justify_between()
                 .gap(scaled_px(4.0))
-                .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
-                    if ev.click_count() >= 2 {
-                        this.execute_command(CommandId::FocusAddress, window, cx);
-                    }
+                .on_click(cx.listener(|this, _ev: &gpui::ClickEvent, window, cx| {
+                    this.execute_command(CommandId::FocusAddress, window, cx);
                 }))
                 .child(
                     div()
@@ -4125,13 +4126,6 @@ impl LumenWindow {
                                 )
                         })),
                 )
-                .child(
-                    icon_btn("addr-edit", "✎", false, false, pal).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.execute_command(CommandId::FocusAddress, window, cx);
-                        },
-                    )),
-                )
                 .into_any_element()
         };
 
@@ -4153,39 +4147,39 @@ impl LumenWindow {
             .items_center()
             .gap(scaled_px(6.0))
             .child(
-                icon_btn("nav-side", "◧", sidebar_vis, false, pal).on_click(cx.listener(
-                    |this, _, window, cx| {
+                icon_svg_btn("nav-side", UiIcon::Sidebar, 15.0, sidebar_vis, false, pal).on_click(
+                    cx.listener(|this, _, window, cx| {
                         this.execute_command(CommandId::ToggleSidebar, window, cx);
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                icon_btn("nav-back", "←", false, !can_back, pal).when(can_back, |b| {
+                icon_svg_btn("nav-back", UiIcon::ArrowLeft, 14.0, false, !can_back, pal).when(can_back, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| {
                         this.execute_command(CommandId::NavigateBack, window, cx);
                     }))
                 }),
             )
             .child(
-                icon_btn("nav-fwd", "→", false, !can_fwd, pal).when(can_fwd, |b| {
+                icon_svg_btn("nav-fwd", UiIcon::ArrowRight, 14.0, false, !can_fwd, pal).when(can_fwd, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| {
                         this.execute_command(CommandId::NavigateForward, window, cx);
                     }))
                 }),
             )
             .child(
-                icon_btn("nav-up", "↑", false, !can_up, pal).when(can_up, |b| {
+                icon_svg_btn("nav-up", UiIcon::ArrowUp, 14.0, false, !can_up, pal).when(can_up, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| {
                         this.execute_command(CommandId::NavigateUp, window, cx);
                     }))
                 }),
             )
             .child(
-                icon_btn("nav-ref", "↻", false, false, pal).on_click(cx.listener(
-                    |this, _, window, cx| {
+                icon_svg_btn("nav-ref", UiIcon::Refresh, 14.0, false, false, pal).on_click(
+                    cx.listener(|this, _, window, cx| {
                         this.execute_command(CommandId::Refresh, window, cx);
-                    },
-                )),
+                    }),
+                ),
             )
             .child(breadcrumb_el)
             .child(
@@ -4279,6 +4273,7 @@ impl LumenWindow {
                                     .text_color(if active { pal.accent } else { pal.text_muted })
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(pal.text))
+                                    .active(|s| s.opacity(0.8))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.execute_command(cid, window, cx);
                                     }))
@@ -4292,11 +4287,10 @@ impl LumenWindow {
                         }),
                     ))
                     .child(
-                        icon_btn("settings-btn", "⚙", false, false, pal).on_click(cx.listener(
-                            |this, _, window, cx| {
+                        icon_svg_btn("settings-btn", UiIcon::Settings, 15.0, false, false, pal)
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.execute_command(CommandId::OpenSettings, window, cx);
-                            },
-                        )),
+                            })),
                     ),
             )
             .into_any_element()
@@ -4306,23 +4300,28 @@ impl LumenWindow {
         let cur_loc = self.active_pane().location.clone();
         let favs = self.services.settings.favorites.clone();
         let workspaces = self.services.settings.workspaces.clone();
-        let quick = system_quick_places();
         let drives = self.services.drives.clone();
         let hover = pal.wash;
+        let press = pal.wash_strong;
 
-        let nav_row = |id: (&'static str, usize), icon: &'static str, label: String, active: bool| {
+        let nav_row = |id: (&'static str, usize), icon: UiIcon, icon_color: gpui::Hsla, label: String, active: bool| {
             div()
                 .id(id)
                 .h(scaled_px(28.0))
                 .px(scaled_px(8.0))
-                .rounded(scaled_px(6.0))
+                .rounded(scaled_px(7.0))
                 .flex()
                 .items_center()
                 .gap(scaled_px(8.0))
                 .bg(if active { pal.selection } else { pal.sidebar })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .child(div().text_size(scaled_px(13.0)).flex_shrink_0().child(icon))
+                .active(move |s| s.bg(press).opacity(0.86))
+                .child(ui_icon(
+                    icon,
+                    14.0,
+                    if active { pal.accent } else { icon_color },
+                ))
                 .child(
                     div()
                         .min_w_0()
@@ -4355,7 +4354,7 @@ impl LumenWindow {
                     .flex_col()
                     .gap(scaled_px(2.0))
                     .child(
-                        nav_row(("sb-home", 0), "⌂", "主页".into(), cur_loc == Location::Home).on_click(
+                        nav_row(("sb-home", 0), UiIcon::Home, pal.text_muted, "主页".into(), cur_loc == Location::Home).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.navigate_active(Location::Home, true, cx);
                             }),
@@ -4364,7 +4363,8 @@ impl LumenWindow {
                     .child(
                         nav_row(
                             ("sb-bin", 0),
-                            "🗑",
+                            UiIcon::Trash,
+                            pal.text_muted,
                             "回收站".into(),
                             cur_loc == Location::RecycleBin,
                         )
@@ -4377,14 +4377,14 @@ impl LumenWindow {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(scaled_px(3.0))
+                    .gap(scaled_px(2.0))
                     .child(
                         div()
                             .px(scaled_px(8.0))
                             .text_size(scaled_px(11.0))
                             .font_weight(FW_SEMIBOLD)
                             .text_color(pal.text_subtle)
-                            .child("收藏夹"),
+                            .child("个人收藏"),
                     )
                     .children(favs.into_iter().enumerate().map(|(i, f)| {
                         let active = cur_loc.as_path() == Some(&f.path);
@@ -4396,11 +4396,16 @@ impl LumenWindow {
                             .gap(scaled_px(2.0))
                             .child(
                                 div().min_w_0().flex_1().child(
-                                    nav_row(("sb-fav", i), "★", f.name, active).on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.navigate_active(Location::Path(p.clone()), true, cx);
-                                        },
-                                    )),
+                                    nav_row(
+                                        ("sb-fav", i),
+                                        UiIcon::Folder,
+                                        pal.category_color(FileCategory::Folder),
+                                        f.name,
+                                        active,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate_active(Location::Path(p.clone()), true, cx);
+                                    })),
                                 ),
                             )
                             .child(
@@ -4510,7 +4515,7 @@ impl LumenWindow {
                                 .gap(scaled_px(2.0))
                                 .child(
                                     div().min_w_0().flex_1().child(
-                                        nav_row(("sb-ws", i), "🗂", ws.name, false).on_click(cx.listener(
+                                        nav_row(("sb-ws", i), UiIcon::Star, pal.accent, ws.name, false).on_click(cx.listener(
                                             move |this, _, _, cx| {
                                                 this.load_workspace(&ws_clone, cx);
                                             },
@@ -4538,29 +4543,6 @@ impl LumenWindow {
                         })),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(scaled_px(3.0))
-                    .child(
-                        div()
-                            .px(scaled_px(8.0))
-                            .text_size(scaled_px(11.0))
-                            .font_weight(FW_SEMIBOLD)
-                            .text_color(pal.text_subtle)
-                            .child("快速访问"),
-                    )
-                    .children(quick.into_iter().enumerate().map(|(i, q)| {
-                        let active = cur_loc.as_path() == Some(&q.path);
-                        let p = q.path.clone();
-                        nav_row(("sb-qk", i), "📁", q.name.to_owned(), active).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.navigate_active(Location::Path(p.clone()), true, cx);
-                            }),
-                        )
-                    })),
-            )
             .child(
                 div()
                     .flex()
@@ -4651,6 +4633,7 @@ impl LumenWindow {
                             )
                             .child(
                                 div()
+                                    .font_features(ui_font_features())
                                     .text_size(scaled_px(11.0))
                                     .text_color(pal.text_subtle)
                                     .child(format!("可用 {} / {}", format_size(d.free_bytes), format_size(d.total_bytes))),
@@ -5007,22 +4990,10 @@ impl LumenWindow {
                     .gap(scaled_px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(scaled_px(3.0))
-                            .child(
-                                div()
-                                    .text_size(scaled_px(20.0))
-                                    .font_weight(FW_SEMIBOLD)
-                                    .text_color(pal.text)
-                                    .child("Lumen 文件空间"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(scaled_px(12.0))
-                                    .text_color(pal.text_subtle)
-                                    .child("Ctrl+K 全盘秒搜（支持拼音首字母） · 空格快速预览 · Ctrl+\\ 双窗格 · Ctrl+Shift+P 命令面板"),
-                            ),
+                            .text_size(scaled_px(20.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text)
+                            .child("Lumen 文件空间"),
                     )
                     .child({
                         let is_def = is_registered_as_default_explorer();
@@ -5073,29 +5044,33 @@ impl LumenWindow {
                                 let p = fav.path.clone();
                                 div()
                                     .id(("hm-fav", i))
-                                    .w(scaled_px(172.0))
-                                    .p(scaled_px(12.0))
+                                    .px(scaled_px(14.0))
+                                    .py(scaled_px(10.0))
                                     .rounded(scaled_px(8.0))
                                     .bg(pal.input_bg)
                                     .border_1()
                                     .border_color(pal.line)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover))
+                                    .active(|s| s.opacity(0.86))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.navigate_active(Location::Path(p.clone()), true, cx);
                                     }))
                                     .flex()
                                     .items_center()
-                                    .gap(scaled_px(10.0))
-                                    .child(div().text_size(scaled_px(18.0)).child("📁"))
+                                    .gap(scaled_px(8.0))
+                                    .child(ui_icon(
+                                        UiIcon::Folder,
+                                        16.0,
+                                        pal.category_color(FileCategory::Folder),
+                                    ))
                                     .child(
                                         div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().truncate().text_size(scaled_px(13.0)).font_weight(FW_MEDIUM).text_color(pal.text).child(fav.name))
-                                            .child(div().truncate().text_size(scaled_px(11.0)).text_color(pal.text_subtle).child(fav.path.to_string_lossy().into_owned())),
+                                            .whitespace_nowrap()
+                                            .text_size(scaled_px(13.0))
+                                            .font_weight(FW_MEDIUM)
+                                            .text_color(pal.text)
+                                            .child(fav.name),
                                     )
                             })),
                     ),
@@ -5110,7 +5085,7 @@ impl LumenWindow {
                             .text_size(scaled_px(13.0))
                             .font_weight(FW_SEMIBOLD)
                             .text_color(pal.text_muted)
-                            .child("本地与网络驱动器"),
+                            .child("此电脑"),
                     )
                     .child(
                         div()
@@ -5126,7 +5101,7 @@ impl LumenWindow {
                                 };
                                 div()
                                     .id(("hm-drv", i))
-                                    .w(scaled_px(250.0))
+                                    .w(scaled_px(240.0))
                                     .p(scaled_px(12.0))
                                     .rounded(scaled_px(8.0))
                                     .bg(pal.input_bg)
@@ -5134,6 +5109,7 @@ impl LumenWindow {
                                     .border_color(pal.line)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover))
+                                    .active(|s| s.opacity(0.86))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.navigate_active(Location::Path(root.clone()), true, cx);
                                     }))
@@ -5144,26 +5120,14 @@ impl LumenWindow {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .justify_between()
                                             .gap(scaled_px(8.0))
-                                            .child(div().truncate().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child(d.display_name()))
-                                            .when(!d.fs_name.is_empty(), |b| {
-                                                b.child(
-                                                    div()
-                                                        .text_size(scaled_px(10.0))
-                                                        .px(scaled_px(5.0))
-                                                        .py(scaled_px(1.0))
-                                                        .rounded(scaled_px(4.0))
-                                                        .bg(pal.wash)
-                                                        .text_color(pal.text_subtle)
-                                                        .child(d.fs_name),
-                                                )
-                                            }),
+                                            .child(ui_icon(UiIcon::Drive, 15.0, pal.text_muted))
+                                            .child(div().min_w_0().flex_1().truncate().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child(d.display_name())),
                                     )
                                     .child(
                                         div()
                                             .w_full()
-                                            .h(gpui::px(5.0))
+                                            .h(gpui::px(4.0))
                                             .rounded_full()
                                             .bg(pal.wash_strong)
                                             .overflow_hidden()
@@ -5176,13 +5140,13 @@ impl LumenWindow {
                                     )
                                     .child(
                                         div()
+                                            .font_features(ui_font_features())
                                             .text_size(scaled_px(11.0))
                                             .text_color(pal.text_muted)
                                             .child(format!(
-                                                "可用 {} · 共 {}（已用 {:.0}%）",
+                                                "可用 {} / {}",
                                                 format_size(d.free_bytes),
                                                 format_size(d.total_bytes),
-                                                ratio * 100.0
                                             )),
                                     )
                             })),
@@ -5943,27 +5907,30 @@ impl LumenWindow {
                                 .items_center()
                                 .gap(scaled_px(4.0))
                                 .child(
-                                    icon_btn("gal-prev", "‹", false, !can_prev, pal).when(can_prev, |b| {
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.active_tab_mut().active_side = side;
-                                            this.move_list_cursor(-1, false, cx);
-                                        }))
-                                    }),
+                                    icon_svg_btn("gal-prev", UiIcon::ChevronLeft, 14.0, false, !can_prev, pal)
+                                        .when(can_prev, |b| {
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.active_tab_mut().active_side = side;
+                                                this.move_list_cursor(-1, false, cx);
+                                            }))
+                                        }),
                                 )
                                 .child(
                                     div()
+                                        .font_features(ui_font_features())
                                         .whitespace_nowrap()
                                         .text_size(scaled_px(11.0))
                                         .text_color(pal.text_subtle)
                                         .child(format!("{}/{}", active_idx + 1, entries.len())),
                                 )
                                 .child(
-                                    icon_btn("gal-next", "›", false, !can_next, pal).when(can_next, |b| {
-                                        b.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.active_tab_mut().active_side = side;
-                                            this.move_list_cursor(1, false, cx);
-                                        }))
-                                    }),
+                                    icon_svg_btn("gal-next", UiIcon::ChevronRight, 14.0, false, !can_next, pal)
+                                        .when(can_next, |b| {
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.active_tab_mut().active_side = side;
+                                                this.move_list_cursor(1, false, cx);
+                                            }))
+                                        }),
                                 ),
                         ),
                 )
@@ -6218,12 +6185,6 @@ impl LumenWindow {
             .enumerate()
             .map(|(col_idx, col)| {
                 let is_active_col = col_idx == active_col;
-                let col_title = col
-                    .dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| col.dir.to_string_lossy().into_owned());
                 let entries_arc = Arc::new(col.entries.clone());
                 let item_count = entries_arc.len();
                 let selected_path = col.selected_path.clone();
@@ -6463,35 +6424,6 @@ impl LumenWindow {
                     .flex_col()
                     .child(
                         div()
-                            .h(scaled_px(28.0))
-                            .px(scaled_px(10.0))
-                            .bg(pal.sidebar)
-                            .border_b_1()
-                            .border_color(pal.line)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(scaled_px(6.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(scaled_px(12.0))
-                                    .font_weight(if is_active_col { FW_SEMIBOLD } else { FW_MEDIUM })
-                                    .text_color(if is_active_col { pal.text } else { pal.text_muted })
-                                    .child(col_title),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(scaled_px(11.0))
-                                    .text_color(pal.text_subtle)
-                                    .child(format!("{item_count} 项")),
-                            ),
-                    )
-                    .child(
-                        div()
                             .flex_1()
                             .min_h_0()
                             .p(scaled_px(4.0))
@@ -6550,7 +6482,9 @@ impl LumenWindow {
         let single = (menu.target_entries.len() == 1).then(|| menu.target_entries[0].clone());
         let hover = pal.wash;
 
-        let row = |id: &'static str, label: &str, danger: bool| {
+        let press = pal.wash_strong;
+
+        let row_with_key = |id: &'static str, label: &str, key_hint: &str, danger: bool| {
             div()
                 .id(id)
                 .h(scaled_px(28.0))
@@ -6558,13 +6492,25 @@ impl LumenWindow {
                 .rounded(scaled_px(5.0))
                 .flex()
                 .items_center()
+                .justify_between()
+                .gap(scaled_px(12.0))
                 .whitespace_nowrap()
                 .text_size(scaled_px(12.0))
                 .text_color(if danger { pal.danger } else { pal.text })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .child(label.to_owned())
+                .active(move |s| s.bg(press).opacity(0.86))
+                .child(div().child(label.to_owned()))
+                .when(!key_hint.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(scaled_px(11.0))
+                            .text_color(pal.text_subtle)
+                            .child(key_hint.to_owned()),
+                    )
+                })
         };
+        let row = |id: &'static str, label: &str, danger: bool| row_with_key(id, label, "", danger);
 
         let mut items: Vec<AnyElement> = Vec::new();
         if menu.is_recycle_bin && has_sel {
@@ -6752,7 +6698,7 @@ impl LumenWindow {
             }
             items.push(hairline_h(pal).into_any_element());
             items.push(
-                row("cm-copy", "复制 (Ctrl+C)", false)
+                row_with_key("cm-copy", "复制", "Ctrl+C", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::Copy, window, cx);
@@ -6760,18 +6706,18 @@ impl LumenWindow {
                     .into_any_element(),
             );
             items.push(
-                row("cm-cut", "剪切 (Ctrl+X)", false)
+                row_with_key("cm-cut", "剪切", "Ctrl+X", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::Cut, window, cx);
                     }))
                     .into_any_element(),
             );
-            if menu.dir_path.is_some() {
+            if menu.dir_path.is_some() && menu.target_entries.len() >= 2 {
                 let n_sel = menu.target_entries.len();
                 let mkfold_lbl = format!("用所选项目新建文件夹 ({n_sel})");
                 items.push(
-                    row("cm-mkfold", &mkfold_lbl, false)
+                    row_with_key("cm-mkfold", &mkfold_lbl, "Ctrl+Alt+N", false)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.context_menu = None;
                             this.execute_command(CommandId::NewFolderFromSelection, window, cx);
@@ -6800,7 +6746,7 @@ impl LumenWindow {
                     .into_any_element(),
             );
             items.push(
-                row("cm-cpath", "复制完整路径", false)
+                row_with_key("cm-cpath", "复制路径", "Ctrl+Shift+C", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::CopyPath, window, cx);
@@ -6808,7 +6754,12 @@ impl LumenWindow {
                     .into_any_element(),
             );
             items.push(
-                row("cm-ren", if menu.target_entries.len() > 1 { "批量重命名 (F2)" } else { "重命名 (F2)" }, false)
+                row_with_key(
+                    "cm-ren",
+                    if menu.target_entries.len() > 1 { "批量重命名" } else { "重命名" },
+                    "F2",
+                    false,
+                )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::Rename, window, cx);
@@ -6835,7 +6786,7 @@ impl LumenWindow {
             }
             items.push(hairline_h(pal).into_any_element());
             items.push(
-                row("cm-prop", "属性与校验 (Alt+Enter)", false)
+                row_with_key("cm-prop", "属性与校验", "Alt+Enter", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::Properties, window, cx);
@@ -6859,7 +6810,7 @@ impl LumenWindow {
             );
             items.push(hairline_h(pal).into_any_element());
             items.push(
-                row("cm-del", "移至回收站 (Delete)", true)
+                row_with_key("cm-del", "移至回收站", "Delete", true)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::DeleteToBin, window, cx);
@@ -6868,7 +6819,7 @@ impl LumenWindow {
             );
         } else if menu.dir_path.is_some() {
             items.push(
-                row("cm-newdir", "新建文件夹 (Ctrl+Shift+N)", false)
+                row_with_key("cm-newdir", "新建文件夹", "Ctrl+Shift+N", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::NewFolder, window, cx);
@@ -6884,7 +6835,7 @@ impl LumenWindow {
                     .into_any_element(),
             );
             items.push(
-                row("cm-paste", "粘贴 (Ctrl+V)", false)
+                row_with_key("cm-paste", "粘贴", "Ctrl+V", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::Paste, window, cx);
@@ -6892,7 +6843,7 @@ impl LumenWindow {
                     .into_any_element(),
             );
             items.push(
-                row("cm-term", "在此处打开终端 (Alt+T)", false)
+                row_with_key("cm-term", "在此处打开终端", "Alt+T", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.context_menu = None;
                         this.execute_command(CommandId::OpenInTerminal, window, cx);
@@ -6926,9 +6877,9 @@ impl LumenWindow {
                     div()
                         .id("ctx-panel")
                         .absolute()
-                        .left(px(menu.x.clamp(8.0, (viewport_w - 224.0).max(8.0))))
+                        .left(px(menu.x.clamp(8.0, (viewport_w - 242.0).max(8.0))))
                         .top(px(menu.y.clamp(40.0, (viewport_h - 360.0).max(40.0))))
-                        .w(scaled_px(210.0))
+                        .w(scaled_px(228.0))
                         .p(scaled_px(5.0))
                         .rounded(scaled_px(8.0))
                         .bg(pal.elevated)
@@ -7052,6 +7003,8 @@ impl LumenWindow {
         let active_job = self.services.jobs.iter().rev().find(|j| !j.finished);
         let undo_lbl = self.services.undo.peek_undo_label();
 
+        let has_sel_dir = sel.iter().any(|e| e.is_dir());
+
         div()
             .h(scaled_px(26.0))
             .w_full()
@@ -7063,6 +7016,7 @@ impl LumenWindow {
             .items_center()
             .justify_between()
             .gap(scaled_px(12.0))
+            .font_features(ui_font_features())
             .text_size(scaled_px(11.0))
             .text_color(pal.text_muted)
             .child(
@@ -7082,17 +7036,19 @@ impl LumenWindow {
                             }
                         )))
                     })
-                    .child(
-                        div()
-                            .id("sb-dirsize")
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(pal.accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.compute_selected_dir_sizes(cx);
-                            }))
-                            .child("计算目录大小"),
-                    )
+                    .when(has_sel_dir, |d| {
+                        d.child(
+                            div()
+                                .id("sb-dirsize")
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(pal.accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.compute_selected_dir_sizes(cx);
+                                }))
+                                .child("计算目录大小"),
+                        )
+                    })
                     .when_some(undo_lbl, |d, lbl| {
                         d.child(
                             div()
@@ -7150,15 +7106,14 @@ impl LumenWindow {
                                 .child(format!("传输记录 ({})", self.services.jobs.len())),
                         )
                     })
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .child(if idx_stats.indexing {
-                                format!("索引建立中 ({} 项)…", idx_stats.total_items)
-                            } else {
-                                format!("索引 {} 条", idx_stats.total_items)
-                            }),
-                    ),
+                    .when(idx_stats.indexing, |d| {
+                        d.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(pal.text_subtle)
+                                .child(format!("索引建立中 ({} 项)…", idx_stats.total_items)),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -7259,6 +7214,8 @@ impl gpui::Render for LumenWindow {
             let can_stage = !self.active_pane().selected_entries().is_empty();
             let hover_shelf = pal.wash;
 
+            let shelf_is_empty = shelf_items.is_empty();
+            let shelf_dock_h = if shelf_is_empty { 86.0 } else { 210.0 };
             let docked_shelf = if shelf_on {
                 let drag_accent = pal.accent;
                 let drag_wash = pal.accent_soft;
@@ -7266,7 +7223,7 @@ impl gpui::Render for LumenWindow {
                     .id("docked-shelf-box")
                     .when_else(
                         show_side_preview,
-                        |d| d.h(scaled_px(210.0)).flex_shrink_0().border_t_1().border_color(pal.line),
+                        |d| d.h(scaled_px(shelf_dock_h)).flex_shrink_0().border_t_1().border_color(pal.line),
                         |d| d.flex_1().min_h_0(),
                     )
                     .p(scaled_px(10.0))
@@ -7507,9 +7464,9 @@ impl gpui::Render for LumenWindow {
                     .flex()
                     .flex_col()
                     .when(show_side_preview, |d| {
-                        let shelf_h = if shelf_on { 210.0 } else { 32.0 };
+                        let shelf_h = if shelf_on { shelf_dock_h } else { 32.0 };
                         let avail_pv_h = (vp_h / scale_factor - 108.0 - shelf_h).max(300.0);
-                        let media_h_hint = (avail_pv_h - 190.0).clamp(240.0, 740.0);
+                        let media_h_hint = (avail_pv_h - 165.0).clamp(260.0, 780.0);
                         d.child(
                             div()
                                 .id("preview-pane-scroll")
