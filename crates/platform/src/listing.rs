@@ -103,6 +103,26 @@ fn to_entry(dir: &Path, data: &WIN32_FIND_DATAW) -> Option<Entry> {
     })
 }
 
+/// Inspects a single path via Win32 `FindFirstFileExW`, returning `None` if missing or unreadable.
+pub fn entry_from_path(path: &Path) -> Option<Entry> {
+    let parent = path.parent()?;
+    let w = long_path(path);
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe {
+        FindFirstFileExW(
+            PCWSTR(w.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            Default::default(),
+        )
+    }
+    .ok()?;
+    let _ = unsafe { FindClose(handle) };
+    to_entry(parent, &data)
+}
+
 /// Fast Win32 batched directory enumeration (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`).
 pub fn list_dir_batched(
     dir: &Path,

@@ -13,16 +13,15 @@ use gpui::{
 use lumen_core::compare::DiffKind;
 use lumen_core::format::{format_duration_ms, format_size, format_timestamp_ms};
 use lumen_core::history::Location;
-use lumen_core::photos::justify_photo_rows;
 use lumen_core::rename::{CaseMode, RenameInput, RenameMode, RenamePreviewItem, RenameSpec, plan_rename_steps, preview_rename};
 use lumen_core::undo::UndoableAction;
 use lumen_core::workspace::{FavoriteItem, FolderViewPref, SavedTab, SavedWorkspace, ThemeMode};
-use lumen_core::{AspectFilter, Entry, FileCategory, SortDir, SortKey, ViewMode};
+use lumen_core::{AspectFilter, ColorTag, Entry, FileCategory, SortDir, SortKey, ViewMode};
 use lumen_index::SearchQuery;
 use lumen_platform::clipboard::{copy_text_to_clipboard, read_files_from_clipboard, write_files_to_clipboard};
 use lumen_platform::drives::{DriveKind, eject_drive, list_drives, system_quick_places};
 use lumen_platform::foldersize::{analyze_directory_space, compute_folder_size};
-use lumen_platform::listing::list_dir_batched;
+use lumen_platform::listing::{entry_from_path, list_dir_batched};
 use lumen_platform::ole_drag::{
     cursor_outside_window, is_external_drag_active, start_external_file_drag_deferred,
 };
@@ -44,7 +43,7 @@ use lumen_platform::transfer::{
     execute_transfer,
 };
 use lumen_ui::theme::{
-    FW_MEDIUM, FW_SEMIBOLD, ThemePalette, UI_FONT, scaled_px, set_dark_active, set_scale_pct,
+    FW_MEDIUM, FW_SEMIBOLD, ThemePalette, UI_FONT, hex, scaled_px, set_dark_active, set_scale_pct,
 };
 use lumen_ui::{ButtonTone, TextField, action_button, empty_state, hairline_h, hairline_v, icon_btn, toolbar_chip};
 use raw_window_handle::HasWindowHandle;
@@ -92,11 +91,48 @@ pub struct LumenWindow {
     pub inline_rename_field: gpui::Entity<TextField>,
     pub context_menu: Option<ContextMenuState>,
     pub tools_menu_open: bool,
+    pub filter_bar_open: bool,
     pub shelf_open: bool,
     pub toast: Option<ToastMsg>,
     pub bounds_save_pending: bool,
     marquee: Option<MarqueeState>,
     item_mouse_down_consumed: bool,
+    spring_hover: Option<(SpringTarget, u64)>,
+    spring_gen: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SpringTarget {
+    Dir {
+        side: PaneSide,
+        col_idx: Option<usize>,
+        path: PathBuf,
+    },
+    Loc {
+        side: PaneSide,
+        loc: Location,
+    },
+}
+
+fn render_tag_dots(tags: &[ColorTag], dot_px: f32) -> Option<AnyElement> {
+    if tags.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap(scaled_px(2.0))
+            .children(tags.iter().take(3).map(|&t| {
+                div()
+                    .w(scaled_px(dot_px))
+                    .h(scaled_px(dot_px))
+                    .rounded_full()
+                    .bg(hex(t.hex_color()))
+            }))
+            .into_any_element(),
+    )
 }
 
 #[derive(Clone)]
@@ -104,7 +140,6 @@ struct MarqueeState {
     side: PaneSide,
     view_mode: ViewMode,
     col_idx: Option<usize>,
-    pane_content_w: f32,
     anchor: gpui::Point<gpui::Pixels>,
     current: gpui::Point<gpui::Pixels>,
     base_selection: HashSet<PathBuf>,
@@ -499,13 +534,17 @@ impl LumenWindow {
             inline_rename_field,
             context_menu: None,
             tools_menu_open: false,
+            filter_bar_open: false,
             shelf_open: true,
             toast: None,
             bounds_save_pending: false,
             marquee: None,
             item_mouse_down_consumed: false,
+            spring_hover: None,
+            spring_gen: 0,
         };
 
+        win.services.settings.preview_open = true;
         win.apply_theme_and_scale(window);
         let tab_count = win.tabs.len();
         for idx in 0..tab_count {
@@ -620,6 +659,10 @@ impl LumenWindow {
             PaneSide::Left => &mut tab.left,
         };
         pane.location = loc.clone();
+        pane.expanded_dirs.clear();
+        pane.expanded_children.clear();
+        pane.expanded_loading.clear();
+        pane.detail_rows.clear();
         if push_history {
             pane.history.push(loc);
         }
@@ -902,6 +945,44 @@ impl LumenWindow {
                         p.loading = false;
                         p.raw_entries = hits.into_iter().map(|h| h.entry).collect();
                         p.visible_entries = p.raw_entries.clone();
+                        p.rebuild_detail_rows();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Location::Tag(tag) => {
+                pane.raw_entries.clear();
+                pane.visible_entries.clear();
+                pane.loading = true;
+                let tagged_paths = self.services.tags.paths_with_tag(tag);
+                cx.spawn(async move |weak, cx| {
+                    let entries = cx
+                        .background_executor()
+                        .spawn(async move {
+                            tagged_paths
+                                .into_iter()
+                                .filter_map(|p| entry_from_path(&p))
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                            return;
+                        };
+                        let p = match side {
+                            PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                                Some(r) => r,
+                                None => return,
+                            },
+                            PaneSide::Left => &mut this.tabs[t_idx].left,
+                        };
+                        if p.generation != req_gen {
+                            return;
+                        }
+                        p.loading = false;
+                        p.raw_entries = entries;
+                        p.recompute_visible();
                         cx.notify();
                     });
                 })
@@ -1510,10 +1591,180 @@ impl LumenWindow {
         self.services.settings.default_view_mode = mode;
         if mode == ViewMode::Columns {
             self.sync_columns_root(idx, side);
+        } else if mode == ViewMode::Details {
+            self.active_pane_mut().rebuild_detail_rows();
+        } else if mode == ViewMode::Gallery && self.active_pane().selection.is_empty() && !self.active_pane().visible_entries.is_empty() {
+            self.active_pane_mut().select_single(0);
+            self.update_preview_for_selection(cx);
         }
         self.save_folder_view_pref();
         let _ = self.services.settings.save();
         cx.notify();
+    }
+
+    pub fn toggle_detail_dir_expand(&mut self, side: PaneSide, dir: PathBuf, cx: &mut Context<Self>) {
+        let tab_idx = self.active_tab;
+        let tab_id = self.tabs[tab_idx].id;
+        let pane = match side {
+            PaneSide::Right => match self.tabs[tab_idx].right.as_mut() {
+                Some(r) => r,
+                None => return,
+            },
+            PaneSide::Left => &mut self.tabs[tab_idx].left,
+        };
+        if pane.expanded_dirs.remove(&dir) {
+            pane.expanded_loading.remove(&dir);
+            pane.rebuild_detail_rows();
+            cx.notify();
+            return;
+        }
+        pane.expanded_dirs.insert(dir.clone());
+        if pane.expanded_children.contains_key(&dir) {
+            pane.rebuild_detail_rows();
+            cx.notify();
+            return;
+        }
+        pane.expanded_loading.insert(dir.clone());
+        pane.rebuild_detail_rows();
+        cx.notify();
+
+        let dir_bg = dir.clone();
+        let dir_sizes_snap = self.services.dir_sizes.clone();
+        cx.spawn(async move |weak, cx| {
+            let children = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut collected = Vec::new();
+                    let _ = list_dir_batched(&dir_bg, 1024, &|| false, &mut |mut chunk| {
+                        for e in &mut chunk {
+                            if e.is_dir() {
+                                if let Some(&sz) = dir_sizes_snap.get(&e.path) {
+                                    e.computed_dir_size = Some(sz);
+                                }
+                            }
+                        }
+                        collected.extend(chunk);
+                    });
+                    collected
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                let p = match side {
+                    PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
+                        Some(r) => r,
+                        None => return,
+                    },
+                    PaneSide::Left => &mut this.tabs[t_idx].left,
+                };
+                p.expanded_loading.remove(&dir);
+                if p.expanded_dirs.contains(&dir) {
+                    p.expanded_children.insert(dir, children);
+                    p.rebuild_detail_rows();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_spring_open(&mut self) {
+        self.spring_hover = None;
+    }
+
+    fn schedule_spring_open(&mut self, target: SpringTarget, cx: &mut Context<Self>) {
+        if self.spring_hover.as_ref().is_some_and(|(t, _)| t == &target) {
+            return;
+        }
+        self.spring_gen += 1;
+        let spring_token = self.spring_gen;
+        self.spring_hover = Some((target.clone(), spring_token));
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_millis(650)).await;
+            let _ = weak.update(cx, |this, cx| {
+                if is_external_drag_active() {
+                    this.spring_hover = None;
+                    return;
+                }
+                let matches = this
+                    .spring_hover
+                    .as_ref()
+                    .is_some_and(|(t, g)| *g == spring_token && t == &target);
+                if !matches {
+                    return;
+                }
+                this.spring_hover = None;
+                match target {
+                    SpringTarget::Dir {
+                        side,
+                        col_idx: Some(ci),
+                        path,
+                    } => {
+                        let item_idx = this
+                            .active_pane()
+                            .columns
+                            .get(ci)
+                            .and_then(|c| c.entries.iter().position(|e| e.path == path));
+                        if let Some(ii) = item_idx {
+                            this.select_column_entry_mod(side, ci, ii, false, false, cx);
+                        }
+                    }
+                    SpringTarget::Dir {
+                        side,
+                        col_idx: None,
+                        path,
+                    } => {
+                        let idx = this.active_tab;
+                        this.navigate_pane(idx, side, Location::Path(path), true, cx);
+                    }
+                    SpringTarget::Loc { side, loc } => {
+                        let idx = this.active_tab;
+                        this.navigate_pane(idx, side, loc, true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn new_folder_from_selection(&mut self, cx: &mut Context<Self>) {
+        let selected = self.active_pane().selected_entries();
+        if selected.is_empty() {
+            self.push_toast("请先选择要归拢的文件或文件夹", cx);
+            return;
+        }
+        let Some(parent_dir) = self
+            .active_pane()
+            .active_target_dir()
+            .or_else(|| selected[0].path.parent().map(PathBuf::from))
+        else {
+            self.push_toast("当前位置不支持新建文件夹", cx);
+            return;
+        };
+        let mut new_dir = parent_dir.join("新建文件夹");
+        let mut suffix = 2usize;
+        while new_dir.exists() {
+            new_dir = parent_dir.join(format!("新建文件夹 ({suffix})"));
+            suffix += 1;
+        }
+        if let Err(e) = std::fs::create_dir(&new_dir) {
+            self.push_error(format!("创建文件夹失败：{e}"), cx);
+            return;
+        }
+        let srcs: Vec<PathBuf> = selected
+            .into_iter()
+            .map(|e| e.path)
+            .filter(|p| p != &new_dir)
+            .collect();
+        for src in &srcs {
+            if let Some(name) = src.file_name() {
+                self.services.tags.rename_path(src, &new_dir.join(name));
+            }
+        }
+        let _ = self.services.tags.save(&SharedServices::tags_file_path());
+        self.start_transfer_with_resolution(TransferOp::Move, srcs, new_dir, ConflictAction::KeepBoth, cx);
     }
 
     fn sync_columns_root(&mut self, tab_idx: usize, side: PaneSide) {
@@ -1860,7 +2111,7 @@ impl LumenWindow {
         side: PaneSide,
         view_mode: ViewMode,
         col_idx: Option<usize>,
-        pane_content_w: f32,
+        _pane_content_w: f32,
         pos: gpui::Point<gpui::Pixels>,
         shift: bool,
         ctrl: bool,
@@ -1894,7 +2145,6 @@ impl LumenWindow {
             side,
             view_mode,
             col_idx,
-            pane_content_w,
             anchor: pos,
             current: pos,
             base_selection,
@@ -1956,7 +2206,7 @@ impl LumenWindow {
                     (guard.base_handle.bounds(), guard.base_handle.offset())
                 };
                 if x0 <= bounds.origin.x + bounds.size.width && x1 >= bounds.origin.x {
-                    for (idx, e) in pane.visible_entries.iter().enumerate() {
+                    for (idx, (_, e)) in pane.detail_rows.iter().enumerate() {
                         let ry0 = bounds.origin.y + offset.y + row_h_details * idx as f32;
                         let ry1 = ry0 + row_h_details;
                         if ry0 <= y1 && ry1 >= y0 {
@@ -1983,40 +2233,18 @@ impl LumenWindow {
                     }
                 }
             }
-            ViewMode::PhotoWall => {
-                let media_items: Vec<(usize, &Entry)> = pane
-                    .visible_entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| !e.is_dir() && matches!(e.category, FileCategory::Image | FileCategory::Video))
-                    .take(240)
-                    .collect();
-                let has_other = pane
-                    .visible_entries
-                    .iter()
-                    .any(|e| e.is_dir() || !matches!(e.category, FileCategory::Image | FileCategory::Video));
-                let other_off = usize::from(has_other);
-                let aspects: Vec<f32> = media_items
-                    .iter()
-                    .map(|(_, e)| e.media.and_then(|m| m.aspect_ratio()).unwrap_or(1.333))
-                    .collect();
-                let target_w = (mq.pane_content_w - 28.0).max(260.0);
-                let rows = justify_photo_rows(&aspects, target_w, 176.0, 8.0);
-                for (r_idx, row) in rows.iter().enumerate() {
-                    let Some(rb) = pane.grid_scroll.bounds_for_item(other_off + r_idx) else {
-                        continue;
-                    };
-                    if rb.origin.y > y1 || rb.origin.y + rb.size.height < y0 {
-                        continue;
-                    }
-                    let mut cur_x = rb.origin.x;
-                    for (k, mi) in (row.start..row.end).enumerate() {
-                        let w_px = px(row.item_widths[k]);
-                        if cur_x <= x1 && cur_x + w_px >= x0 {
-                            let (orig_idx, e) = media_items[mi];
-                            hits.push((orig_idx, e.path.clone()));
+            ViewMode::Gallery => {
+                let count = pane.visible_entries.len().min(400);
+                for idx in 0..count {
+                    if let Some(b) = pane.gallery_strip_scroll.bounds_for_item(idx) {
+                        if overlaps(
+                            b.origin.x,
+                            b.origin.y,
+                            b.origin.x + b.size.width,
+                            b.origin.y + b.size.height,
+                        ) {
+                            hits.push((idx, pane.visible_entries[idx].path.clone()));
                         }
-                        cur_x += w_px + px(8.0);
                     }
                 }
             }
@@ -2158,6 +2386,8 @@ impl LumenWindow {
                     old_name,
                     new_name: trimmed.to_owned(),
                 });
+                self.services.tags.rename_path(&old_path, &new_path);
+                let _ = self.services.tags.save(&SharedServices::tags_file_path());
                 let idx = self.active_tab;
                 let side = self.active_tab_ref().active_side;
                 self.reload_pane(idx, side, cx);
@@ -2901,11 +3131,14 @@ impl LumenWindow {
                             );
                         }
                     }
-                    Location::GlobalSearch { .. } | Location::RecycleBin => {
+                    Location::GlobalSearch { .. } | Location::RecycleBin | Location::Tag(_) => {
                         self.navigate_active(Location::Home, true, cx);
                     }
                     Location::Home => {}
                 }
+            }
+            CommandId::NewFolderFromSelection => {
+                self.new_folder_from_selection(cx);
             }
             CommandId::NavigateBack => {
                 if let Some(loc) = self.active_pane_mut().history.back() {
@@ -3073,8 +3306,8 @@ impl LumenWindow {
             }
             CommandId::ViewDetails => self.set_pane_view_mode(ViewMode::Details, cx),
             CommandId::ViewGrid => self.set_pane_view_mode(ViewMode::Grid, cx),
-            CommandId::ViewPhotoWall => self.set_pane_view_mode(ViewMode::PhotoWall, cx),
             CommandId::ViewColumns => self.set_pane_view_mode(ViewMode::Columns, cx),
+            CommandId::ViewGallery => self.set_pane_view_mode(ViewMode::Gallery, cx),
             CommandId::ToggleHidden => {
                 self.services.settings.show_hidden = !self.services.settings.show_hidden;
                 let sh = self.services.settings.show_hidden;
@@ -3311,23 +3544,33 @@ impl LumenWindow {
                     return;
                 }
                 "1" | "!" => {
-                    self.execute_command(CommandId::ViewDetails, window, cx);
-                    return;
-                }
-                "2" | "@" => {
                     self.execute_command(CommandId::ViewGrid, window, cx);
                     return;
                 }
+                "2" | "@" => {
+                    self.execute_command(CommandId::ViewDetails, window, cx);
+                    return;
+                }
                 "3" | "#" => {
-                    self.execute_command(CommandId::ViewPhotoWall, window, cx);
+                    self.execute_command(CommandId::ViewColumns, window, cx);
                     return;
                 }
                 "4" | "$" => {
-                    self.execute_command(CommandId::ViewColumns, window, cx);
+                    self.execute_command(CommandId::ViewGallery, window, cx);
+                    return;
+                }
+                "f" => {
+                    self.filter_bar_open = !self.filter_bar_open;
+                    cx.notify();
                     return;
                 }
                 _ => {}
             }
+        }
+
+        if mods.control && mods.alt && key == "n" {
+            self.execute_command(CommandId::NewFolderFromSelection, window, cx);
+            return;
         }
 
         if mods.control && !mods.alt {
@@ -3373,19 +3616,19 @@ impl LumenWindow {
                     return;
                 }
                 "1" => {
-                    self.execute_command(CommandId::ViewDetails, window, cx);
-                    return;
-                }
-                "2" => {
                     self.execute_command(CommandId::ViewGrid, window, cx);
                     return;
                 }
+                "2" => {
+                    self.execute_command(CommandId::ViewDetails, window, cx);
+                    return;
+                }
                 "3" => {
-                    self.execute_command(CommandId::ViewPhotoWall, window, cx);
+                    self.execute_command(CommandId::ViewColumns, window, cx);
                     return;
                 }
                 "4" => {
-                    self.execute_command(CommandId::ViewColumns, window, cx);
+                    self.execute_command(CommandId::ViewGallery, window, cx);
                     return;
                 }
                 "a" => {
@@ -3498,18 +3741,38 @@ impl LumenWindow {
                 }
             }
             "left" => {
-                if self.active_pane().view_mode == ViewMode::Columns {
+                let vm = self.active_pane().view_mode;
+                if vm == ViewMode::Columns {
                     self.step_column_depth(-1, cx);
+                } else if vm == ViewMode::Details {
+                    let side = self.active_tab_ref().active_side;
+                    if let Some(entry) = self.active_pane().focused_entry().cloned() {
+                        if entry.is_dir() && self.active_pane().expanded_dirs.contains(&entry.path) {
+                            self.toggle_detail_dir_expand(side, entry.path, cx);
+                        }
+                    }
+                } else {
+                    self.move_list_cursor(-1, mods.shift, cx);
                 }
             }
             "right" => {
-                if self.active_pane().view_mode == ViewMode::Columns {
+                let vm = self.active_pane().view_mode;
+                if vm == ViewMode::Columns {
                     self.step_column_depth(1, cx);
+                } else if vm == ViewMode::Details {
+                    let side = self.active_tab_ref().active_side;
+                    if let Some(entry) = self.active_pane().focused_entry().cloned() {
+                        if entry.is_dir() && !self.active_pane().expanded_dirs.contains(&entry.path) {
+                            self.toggle_detail_dir_expand(side, entry.path, cx);
+                        }
+                    }
+                } else {
+                    self.move_list_cursor(1, mods.shift, cx);
                 }
             }
             "home" => self.jump_list_cursor(0, mods.shift, cx),
             "end" => {
-                let len = self.active_pane().visible_entries.len();
+                let len = self.active_pane().list_len();
                 if len > 0 {
                     self.jump_list_cursor(len - 1, mods.shift, cx);
                 }
@@ -3519,20 +3782,36 @@ impl LumenWindow {
     }
 
     fn move_list_cursor(&mut self, delta: isize, shift: bool, cx: &mut Context<Self>) {
-        let len = self.active_pane().visible_entries.len();
+        let len = self.active_pane().list_len();
         if len == 0 {
             return;
         }
-        let next = match self.active_pane().cursor_idx {
+        let cur = self.active_pane().cursor_idx.or_else(|| {
+            let p = self.active_pane();
+            (0..len)
+                .find(|&i| p.list_entry(i).is_some_and(|e| p.selection.contains(&e.path)))
+                .or(if p.view_mode == ViewMode::Gallery {
+                    Some(0)
+                } else {
+                    None
+                })
+        });
+        let next = match cur {
             Some(c) => (c as isize + delta).clamp(0, (len - 1) as isize) as usize,
-            None => 0,
+            None => {
+                if delta > 0 {
+                    0
+                } else {
+                    len.saturating_sub(1)
+                }
+            }
         };
         self.jump_list_cursor(next, shift, cx);
     }
 
     fn jump_list_cursor(&mut self, idx: usize, shift: bool, cx: &mut Context<Self>) {
         let pane = self.active_pane_mut();
-        if idx >= pane.visible_entries.len() {
+        if idx >= pane.list_len() {
             return;
         }
         if shift {
@@ -3540,7 +3819,12 @@ impl LumenWindow {
         } else {
             pane.select_single(idx);
         }
-        pane.list_scroll.scroll_to_item(idx, ScrollStrategy::Top);
+        match pane.view_mode {
+            ViewMode::Details => pane.list_scroll.scroll_to_item(idx, ScrollStrategy::Top),
+            ViewMode::Gallery => pane.gallery_strip_scroll.scroll_to_item(idx),
+            ViewMode::Grid => pane.grid_scroll.scroll_to_item(idx),
+            ViewMode::Columns => {}
+        }
         self.update_preview_for_selection(cx);
         cx.notify();
     }
@@ -3703,7 +3987,38 @@ impl LumenWindow {
             .into_any_element()
     }
 
+    fn preview_callbacks(
+        &self,
+        cx: &Context<Self>,
+    ) -> (
+        Box<dyn Fn(&mut Window, &mut gpui::App)>,
+        Box<dyn Fn(&mut Window, &mut gpui::App)>,
+        Box<dyn Fn(&Path, &mut Window, &mut gpui::App)>,
+    ) {
+        let pdf_prev = {
+            let ent = cx.entity().clone();
+            Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
+                ent.update(cx, |this, cx| this.step_pdf_page(-1, cx));
+            }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
+        };
+        let pdf_next = {
+            let ent = cx.entity().clone();
+            Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
+                ent.update(cx, |this, cx| this.step_pdf_page(1, cx));
+            }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
+        };
+        let open_ext = {
+            let ent = cx.entity().clone();
+            Box::new(move |p: &Path, _w: &mut Window, cx: &mut gpui::App| {
+                let p = p.to_path_buf();
+                ent.update(cx, |this, cx| this.open_external_path(&p, cx));
+            }) as Box<dyn Fn(&Path, &mut Window, &mut gpui::App)>
+        };
+        (pdf_prev, pdf_next, open_ext)
+    }
+
     fn render_toolbar(&mut self, pal: &ThemePalette, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let active_side = self.active_tab_ref().active_side;
         let pane = self.active_pane();
         let can_back = pane.history.can_back();
         let can_fwd = pane.history.can_forward();
@@ -3713,6 +4028,9 @@ impl LumenWindow {
         let preview_open = self.services.settings.preview_open;
         let sidebar_vis = self.services.settings.sidebar_visible;
         let is_global_search = matches!(pane.location, Location::GlobalSearch { .. });
+        let filter_active = self.filter_bar_open
+            || pane.filter.category.is_some()
+            || pane.filter.aspect != AspectFilter::All;
         let cur_loc = pane.location.clone();
 
         let breadcrumb_el = if self.address_editing {
@@ -3757,6 +4075,11 @@ impl LumenWindow {
                         .overflow_hidden()
                         .children(crumbs.into_iter().enumerate().map(|(i, (label, target_loc))| {
                             let hover = pal.wash_strong;
+                            let drag_accent = pal.accent;
+                            let drag_wash = pal.accent_soft;
+                            let t_click = target_loc.clone();
+                            let t_drop = target_loc.clone();
+                            let t_spring = target_loc.clone();
                             div()
                                 .flex()
                                 .items_center()
@@ -3776,9 +4099,29 @@ impl LumenWindow {
                                         .text_color(pal.text)
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(hover))
+                                        .drag_over::<DraggedPaths>(move |s, _, _, _| s.bg(drag_wash).border_1().border_color(drag_accent))
+                                        .on_drag_move::<DraggedPaths>(cx.listener(move |this, ev: &gpui::DragMoveEvent<DraggedPaths>, _, cx| {
+                                            if ev.bounds.contains(&ev.event.position) {
+                                                this.schedule_spring_open(
+                                                    SpringTarget::Loc {
+                                                        side: active_side,
+                                                        loc: t_spring.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .on_drop::<DraggedPaths>(cx.listener(move |this, dp: &DraggedPaths, _, cx| {
+                                            this.clear_spring_open();
+                                            if let Some(dest_dir) = t_drop.as_path().cloned() {
+                                                if !dp.paths.is_empty() && dp.paths.iter().any(|p| p.parent() != Some(dest_dir.as_path())) {
+                                                    this.begin_transfer(TransferOp::Copy, dp.paths.clone(), dest_dir, cx);
+                                                }
+                                            }
+                                        }))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.navigate_active(target_loc.clone(), true, cx);
+                                            this.navigate_active(t_click.clone(), true, cx);
                                         }))
                                         .child(label),
                                 )
@@ -3793,6 +4136,13 @@ impl LumenWindow {
                 )
                 .into_any_element()
         };
+
+        let view_items: [(ViewMode, CommandId, &'static str, &'static str); 4] = [
+            (ViewMode::Grid, CommandId::ViewGrid, "vm-grd", "图标"),
+            (ViewMode::Details, CommandId::ViewDetails, "vm-det", "列表"),
+            (ViewMode::Columns, CommandId::ViewColumns, "vm-col", "分栏"),
+            (ViewMode::Gallery, CommandId::ViewGallery, "vm-gal", "画廊"),
+        ];
 
         div()
             .h(scaled_px(42.0))
@@ -3842,60 +4192,102 @@ impl LumenWindow {
             .child(breadcrumb_el)
             .child(
                 div()
-                    .w(scaled_px(210.0))
+                    .w(scaled_px(252.0))
+                    .h(scaled_px(30.0))
                     .flex_shrink_0()
+                    .rounded(scaled_px(6.0))
+                    .bg(pal.input_bg)
+                    .border_1()
+                    .border_color(if is_global_search { pal.accent } else { pal.line })
+                    .px(scaled_px(4.0))
                     .flex()
                     .items_center()
                     .gap(scaled_px(4.0))
                     .child(div().flex_1().min_w_0().child(self.filter_field.clone()))
                     .child(
-                        toolbar_chip("search-scope", if is_global_search { "全盘" } else { "当前" }, is_global_search, pal)
+                        div()
+                            .id("search-scope-pill")
+                            .px(scaled_px(6.0))
+                            .py(scaled_px(2.0))
+                            .rounded(scaled_px(4.0))
+                            .bg(if is_global_search { pal.accent_soft } else { pal.surface })
+                            .border_1()
+                            .border_color(if is_global_search { pal.accent } else { pal.line })
+                            .text_size(scaled_px(11.0))
+                            .font_weight(FW_MEDIUM)
+                            .text_color(if is_global_search { pal.accent } else { pal.text_muted })
+                            .whitespace_nowrap()
+                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if matches!(this.active_pane().location, Location::GlobalSearch { .. }) {
                                     this.execute_command(CommandId::NavigateBack, window, cx);
                                 } else {
                                     this.execute_command(CommandId::GlobalSearch, window, cx);
                                 }
-                            })),
+                            }))
+                            .child(if is_global_search { "全盘" } else { "当前" }),
+                    )
+                    .child(
+                        div()
+                            .id("filter-strip-btn")
+                            .px(scaled_px(5.0))
+                            .py(scaled_px(2.0))
+                            .rounded(scaled_px(4.0))
+                            .bg(if filter_active { pal.accent_soft } else { pal.input_bg })
+                            .text_size(scaled_px(11.0))
+                            .text_color(if filter_active { pal.accent } else { pal.text_subtle })
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.wash))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.filter_bar_open = !this.filter_bar_open;
+                                cx.notify();
+                            }))
+                            .child("筛选"),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(scaled_px(4.0))
+                    .gap(scaled_px(6.0))
                     .flex_shrink_0()
-                    .child(toolbar_chip("vm-det", "详情", view_mode == ViewMode::Details, pal).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::ViewDetails, window, cx);
-                        }),
-                    ))
-                    .child(toolbar_chip("vm-grd", "网格", view_mode == ViewMode::Grid, pal).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::ViewGrid, window, cx);
-                        }),
-                    ))
-                    .child(toolbar_chip("vm-wall", "照片墙", view_mode == ViewMode::PhotoWall, pal).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::ViewPhotoWall, window, cx);
-                        }),
-                    ))
-                    .child(toolbar_chip("vm-col", "分栏", view_mode == ViewMode::Columns, pal).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::ViewColumns, window, cx);
-                        }),
-                    ))
-                    .child(toolbar_chip("dual-btn", "双栏", is_dual, pal).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.execute_command(CommandId::ToggleDualPane, window, cx);
-                        },
-                    )))
-                    .child(toolbar_chip("prev-btn", "预览", preview_open, pal).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.execute_command(CommandId::TogglePreviewPane, window, cx);
-                        },
-                    )))
-                    .child(toolbar_chip("tools-btn", "工具 ▾", self.tools_menu_open, pal).on_click(
+                    .child(
+                        div()
+                            .h(scaled_px(30.0))
+                            .px(scaled_px(3.0))
+                            .rounded(scaled_px(7.0))
+                            .bg(pal.input_bg)
+                            .border_1()
+                            .border_color(pal.line)
+                            .flex()
+                            .items_center()
+                            .gap(scaled_px(2.0))
+                            .children(view_items.into_iter().map(|(vm, cid, id_s, lbl)| {
+                                let active = view_mode == vm;
+                                div()
+                                    .id(id_s)
+                                    .h(scaled_px(24.0))
+                                    .px(scaled_px(9.0))
+                                    .rounded(scaled_px(5.0))
+                                    .bg(if active { pal.surface } else { pal.input_bg })
+                                    .border_1()
+                                    .border_color(if active { pal.line_strong } else { pal.input_bg })
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(scaled_px(12.0))
+                                    .font_weight(if active { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                                    .text_color(if active { pal.accent } else { pal.text_muted })
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(pal.text))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.execute_command(cid, window, cx);
+                                    }))
+                                    .child(lbl)
+                            })),
+                    )
+                    .child(toolbar_chip("tools-btn", "工具 ▾", self.tools_menu_open || is_dual, pal).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.tools_menu_open = !this.tools_menu_open;
                             cx.notify();
@@ -4032,6 +4424,70 @@ impl LumenWindow {
                                     .child("×"),
                             )
                     })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(4.0))
+                    .child(
+                        div()
+                            .px(scaled_px(8.0))
+                            .text_size(scaled_px(11.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text_subtle)
+                            .child("标签"),
+                    )
+                    .child(
+                        div()
+                            .px(scaled_px(4.0))
+                            .flex()
+                            .flex_wrap()
+                            .gap(scaled_px(4.0))
+                            .children(ColorTag::ALL.into_iter().enumerate().map(|(i, tag)| {
+                                let active = cur_loc == Location::Tag(tag);
+                                let cnt = self.services.tags.count_for(tag);
+                                div()
+                                    .id(("sb-tag", i))
+                                    .h(scaled_px(24.0))
+                                    .px(scaled_px(7.0))
+                                    .rounded(scaled_px(12.0))
+                                    .border_1()
+                                    .border_color(if active { pal.accent } else { pal.line })
+                                    .bg(if active { pal.selection } else { pal.surface })
+                                    .flex()
+                                    .items_center()
+                                    .gap(scaled_px(5.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate_active(Location::Tag(tag), true, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(scaled_px(8.0))
+                                            .h(scaled_px(8.0))
+                                            .rounded_full()
+                                            .bg(hex(tag.hex_color())),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(scaled_px(11.5))
+                                            .font_weight(if active { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                                            .text_color(if active { pal.accent } else { pal.text })
+                                            .child(tag.label_zh()),
+                                    )
+                                    .when(cnt > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(scaled_px(10.5))
+                                                .text_color(pal.text_subtle)
+                                                .child(cnt.to_string()),
+                                        )
+                                    })
+                            })),
+                    ),
             )
             .when(!workspaces.is_empty(), |d| {
                 d.child(
@@ -4228,13 +4684,19 @@ impl LumenWindow {
         let view_mode = pane_ref.view_mode;
         let sort = pane_ref.sort;
         let entries = pane_ref.visible_entries.clone();
+        let detail_rows = pane_ref.detail_rows.clone();
+        let expanded_dirs = pane_ref.expanded_dirs.clone();
+        let expanded_loading = pane_ref.expanded_loading.clone();
         let selection = pane_ref.selection.clone();
         let cursor_idx = pane_ref.cursor_idx;
         let list_scroll = pane_ref.list_scroll.clone();
         let grid_scroll = pane_ref.grid_scroll.clone();
+        let gallery_strip_scroll = pane_ref.gallery_strip_scroll.clone();
         let grid_size = pane_ref.grid_size;
         let cur_cat = pane_ref.filter.category;
         let cur_aspect = pane_ref.filter.aspect;
+        let has_query = !pane_ref.filter.query.trim().is_empty();
+        let is_global_search = matches!(loc, Location::GlobalSearch { .. });
         let compare_marks = pane_ref.compare_marks.clone();
         let compare_only_diffs = pane_ref.compare_only_diffs;
 
@@ -4259,16 +4721,16 @@ impl LumenWindow {
             }
             ViewMode::Details | ViewMode::Columns => {
                 let start = cursor_idx.unwrap_or(0).saturating_sub(20);
-                for e in entries.iter().take(55).chain(entries.iter().skip(start).take(40)) {
+                for (_, e) in detail_rows.iter().take(55).chain(detail_rows.iter().skip(start).take(40)) {
                     self.request_thumbnail_if_needed(e, 96, cx);
                 }
                 if self.services.settings.columns.show_media {
-                    for e in entries.iter().take(24).chain(entries.iter().skip(start).take(20)) {
+                    for (_, e) in detail_rows.iter().take(24).chain(detail_rows.iter().skip(start).take(20)) {
                         self.request_media_probe_if_needed(e, cx);
                     }
                 }
             }
-            ViewMode::Grid | ViewMode::PhotoWall => {
+            ViewMode::Grid | ViewMode::Gallery => {
                 for e in entries.iter().take(60) {
                     self.request_thumbnail_if_needed(e, 240, cx);
                 }
@@ -4313,7 +4775,9 @@ impl LumenWindow {
                 ViewMode::Details | ViewMode::Columns => self.render_details_list(
                     side,
                     pane_content_w,
-                    &entries,
+                    &detail_rows,
+                    &expanded_dirs,
+                    &expanded_loading,
                     &selection,
                     cursor_idx,
                     sort,
@@ -4331,19 +4795,25 @@ impl LumenWindow {
                     pal,
                     cx,
                 ),
-                ViewMode::PhotoWall => self.render_photo_wall(
+                ViewMode::Gallery => self.render_gallery_view(
                     side,
-                    pane_content_w,
                     &entries,
                     &selection,
-                    grid_scroll,
+                    cursor_idx,
+                    gallery_strip_scroll,
                     pal,
                     cx,
                 ),
             }
         };
 
-        let show_filter_strip = loc != Location::Home;
+        let show_filter_strip = loc != Location::Home
+            && (self.filter_bar_open
+                || has_query
+                || is_global_search
+                || cur_cat.is_some()
+                || cur_aspect != AspectFilter::All
+                || (compare_active && is_dual));
         let in_bin = loc == Location::RecycleBin;
 
         div()
@@ -4435,8 +4905,7 @@ impl LumenWindow {
                                     }),
                                 )
                                 .when(
-                                    view_mode == ViewMode::PhotoWall
-                                        || cur_cat == Some(FileCategory::Image)
+                                    cur_cat == Some(FileCategory::Image)
                                         || cur_cat == Some(FileCategory::Video),
                                     |x| {
                                         x.child(hairline_v(pal)).children(
@@ -4729,7 +5198,9 @@ impl LumenWindow {
         &self,
         side: PaneSide,
         pane_content_w: f32,
-        entries: &[Entry],
+        detail_rows: &[(usize, Entry)],
+        expanded_dirs: &HashSet<PathBuf>,
+        expanded_loading: &HashSet<PathBuf>,
         selection: &HashSet<PathBuf>,
         cursor_idx: Option<usize>,
         sort: lumen_core::SortSpec,
@@ -4852,7 +5323,10 @@ impl LumenWindow {
                 )
             });
 
-        let entries_arc = Arc::new(entries.to_vec());
+        let rows_arc = Arc::new(detail_rows.to_vec());
+        let expanded_arc = Arc::new(expanded_dirs.clone());
+        let loading_arc = Arc::new(expanded_loading.clone());
+        let tags_arc = Arc::new(self.services.tags.clone());
         let selection_arc = Arc::new(selection.clone());
         let compare_arc = Arc::new(compare_marks.clone());
         let thumbs_snap = self.services.thumbs.ready_snapshot();
@@ -4860,7 +5334,7 @@ impl LumenWindow {
         let cols_copy = cols.clone();
         let rename_target = self.inline_rename_target.clone();
         let rename_field = self.inline_rename_field.clone();
-        let item_count = entries_arc.len();
+        let item_count = rows_arc.len();
         let ent_handle = cx.entity().clone();
 
         let list_el = uniform_list(
@@ -4869,10 +5343,14 @@ impl LumenWindow {
             move |range, _window, _cx| {
                 range
                     .map(|idx| {
-                        let e = &entries_arc[idx];
+                        let (depth, e) = &rows_arc[idx];
+                        let depth = *depth;
                         let selected = selection_arc.contains(&e.path);
                         let is_cursor = cursor_idx == Some(idx);
                         let is_renaming = rename_target.as_ref() == Some(&e.path);
+                        let is_expanded = e.is_dir() && expanded_arc.contains(&e.path);
+                        let is_exp_loading = e.is_dir() && loading_arc.contains(&e.path);
+                        let row_tags = tags_arc.tags_for(&e.path).to_vec();
                         let diff = compare_arc
                             .as_ref()
                             .as_ref()
@@ -4911,6 +5389,9 @@ impl LumenWindow {
                         let e_click = e.clone();
                         let e_rclick = e.clone();
                         let e_coll_p = e.path.clone();
+                        let e_exp_p = e.path.clone();
+                        let e_spring_p = e.path.clone();
+                        let is_dir_row = e.is_dir();
                         let thumb = thumbs_snap.get(&e.path).cloned();
                         let dragged = make_dragged_paths(
                             &e.path,
@@ -4922,6 +5403,8 @@ impl LumenWindow {
                         let ent_l = ent_handle.clone();
                         let ent_c = ent_handle.clone();
                         let ent_r = ent_handle.clone();
+                        let ent_exp = ent_handle.clone();
+                        let ent_sp = ent_handle.clone();
 
                         div()
                             .id(("row", idx))
@@ -4944,6 +5427,24 @@ impl LumenWindow {
                                 dragged,
                                 move |dp, _, _, cx| build_drag_badge(dp, pal_copy, cx),
                             )
+                            .when(is_dir_row, |d| {
+                                d.on_drag_move::<DraggedPaths>(move |ev, _, cx| {
+                                    if ev.bounds.contains(&ev.event.position)
+                                        && !ev.drag(cx).paths.contains(&e_spring_p)
+                                    {
+                                        ent_sp.update(cx, |this, cx| {
+                                            this.schedule_spring_open(
+                                                SpringTarget::Dir {
+                                                    side,
+                                                    col_idx: None,
+                                                    path: e_spring_p.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                            })
                             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                 ent_l.update(cx, |this, cx| {
                                     this.handle_entry_mouse_down(
@@ -4998,9 +5499,42 @@ impl LumenWindow {
                                 div()
                                     .flex_1()
                                     .min_w(scaled_px(100.0))
+                                    .pl(scaled_px(depth as f32 * 16.0))
                                     .flex()
                                     .items_center()
-                                    .gap(scaled_px(8.0))
+                                    .gap(scaled_px(6.0))
+                                    .child(if is_dir_row {
+                                        div()
+                                            .id(("det-exp", idx))
+                                            .w(scaled_px(16.0))
+                                            .h(scaled_px(16.0))
+                                            .flex_shrink_0()
+                                            .rounded(scaled_px(3.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(scaled_px(10.0))
+                                            .text_color(pal_copy.text_subtle)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(pal_copy.wash_strong).text_color(pal_copy.text))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                ent_exp.update(cx, |this, cx| {
+                                                    this.toggle_detail_dir_expand(side, e_exp_p.clone(), cx);
+                                                });
+                                            })
+                                            .child(if is_exp_loading {
+                                                "…"
+                                            } else if is_expanded {
+                                                "▾"
+                                            } else {
+                                                "▸"
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        div().w(scaled_px(16.0)).flex_shrink_0().into_any_element()
+                                    })
                                     .child(
                                         div()
                                             .w(scaled_px(18.0))
@@ -5029,13 +5563,21 @@ impl LumenWindow {
                                         div()
                                             .min_w_0()
                                             .flex_1()
-                                            .truncate()
-                                            .text_color(if e.is_hidden() {
-                                                pal_copy.text_muted
-                                            } else {
-                                                pal_copy.text
-                                            })
-                                            .child(e.name.to_string())
+                                            .flex()
+                                            .items_center()
+                                            .gap(scaled_px(6.0))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(if e.is_hidden() {
+                                                        pal_copy.text_muted
+                                                    } else {
+                                                        pal_copy.text
+                                                    })
+                                                    .child(e.name.to_string()),
+                                            )
+                                            .when_some(render_tag_dots(&row_tags, 7.0), |d, dots| d.child(dots))
                                             .into_any_element()
                                     }),
                             )
@@ -5194,14 +5736,18 @@ impl LumenWindow {
             .children(entries.iter().take(400).enumerate().map(|(idx, e)| {
                 let selected = selection.contains(&e.path);
                 let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
+                let tile_tags = self.services.tags.tags_for(&e.path).to_vec();
                 let e_click = e.clone();
                 let e_coll_p = e.path.clone();
+                let e_spring_p = e.path.clone();
+                let is_dir_tile = e.is_dir();
                 let dragged = make_dragged_paths(&e.path, e.category, thumb.clone(), selection, false);
                 let pal_drag = *pal;
                 let hover = pal.wash;
 
                 div()
                     .id(("gtile", idx))
+                    .relative()
                     .w(scaled_px(tile_sz))
                     .p(scaled_px(8.0))
                     .rounded(scaled_px(8.0))
@@ -5218,6 +5764,22 @@ impl LumenWindow {
                         dragged,
                         move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
                     )
+                    .when(is_dir_tile, |d| {
+                        d.on_drag_move::<DraggedPaths>(cx.listener(move |this, ev: &gpui::DragMoveEvent<DraggedPaths>, _, cx| {
+                            if ev.bounds.contains(&ev.event.position)
+                                && !ev.drag(cx).paths.contains(&e_spring_p)
+                            {
+                                this.schedule_spring_open(
+                                    SpringTarget::Dir {
+                                        side,
+                                        col_idx: None,
+                                        path: e_spring_p.clone(),
+                                    },
+                                    cx,
+                                );
+                            }
+                        }))
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                         this.handle_entry_mouse_down(
                             side,
@@ -5268,160 +5830,280 @@ impl LumenWindow {
                     .child(
                         div()
                             .w_full()
-                            .text_size(scaled_px(12.0))
-                            .text_color(pal.text)
-                            .truncate()
-                            .child(e.name.to_string()),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(scaled_px(4.0))
+                            .when_some(render_tag_dots(&tile_tags, 6.0), |d, dots| d.child(dots))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(scaled_px(12.0))
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(e.name.to_string()),
+                            ),
                     )
             }))
             .into_any_element()
     }
 
-    fn render_photo_wall(
+    #[allow(clippy::too_many_arguments)]
+    fn render_gallery_view(
         &self,
         side: PaneSide,
-        pane_content_w: f32,
         entries: &[Entry],
         selection: &HashSet<PathBuf>,
-        scroll: gpui::ScrollHandle,
+        cursor_idx: Option<usize>,
+        strip_scroll: gpui::ScrollHandle,
         pal: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let media_items: Vec<(usize, &Entry)> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| !e.is_dir() && matches!(e.category, FileCategory::Image | FileCategory::Video))
-            .take(360)
-            .collect();
-        let other_items: Vec<(usize, &Entry)> = entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.is_dir() || !matches!(e.category, FileCategory::Image | FileCategory::Video))
-            .take(120)
-            .collect();
-
-        let aspects: Vec<f32> = media_items
-            .iter()
-            .map(|(_, e)| {
-                e.media
-                    .and_then(|m| m.aspect_ratio())
-                    .unwrap_or(1.333)
-            })
-            .collect();
-
-        let target_w = (pane_content_w - 28.0).max(260.0);
-        let rows = justify_photo_rows(&aspects, target_w, 176.0, 8.0);
+        let active_idx = cursor_idx
+            .filter(|&i| i < entries.len())
+            .or_else(|| entries.iter().position(|e| selection.contains(&e.path)))
+            .unwrap_or(0);
+        let focus_entry = entries.get(active_idx).cloned();
+        let (pdf_prev, pdf_next, open_ext) = self.preview_callbacks(cx);
         let hover = pal.wash;
+        let can_prev = active_idx > 0;
+        let can_next = active_idx + 1 < entries.len();
+        let focus_tags = focus_entry
+            .as_ref()
+            .map(|e| self.services.tags.tags_for(&e.path).to_vec())
+            .unwrap_or_default();
 
-        div()
-            .id(("wall-scroll", if side == PaneSide::Left { 0usize } else { 1 }))
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&scroll)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                this.begin_marquee(
-                    side,
-                    ViewMode::PhotoWall,
-                    None,
-                    pane_content_w,
-                    ev.position,
-                    ev.modifiers.shift,
-                    ev.modifiers.control,
-                    window,
-                    cx,
-                );
-            }))
-            .p(scaled_px(12.0))
-            .flex()
-            .flex_col()
-            .gap(scaled_px(8.0))
-            .when(!other_items.is_empty(), |d| {
-                d.child(
+        let hero_header = focus_entry.as_ref().map(|e| {
+            let mut meta_parts = Vec::new();
+            meta_parts.push(e.category.label_zh().to_owned());
+            if let Some(m) = e.media {
+                if m.width > 0 && m.height > 0 {
+                    meta_parts.push(format!("{}×{}", m.width, m.height));
+                }
+                if m.duration_ms > 0 {
+                    meta_parts.push(format_duration_ms(m.duration_ms));
+                }
+            }
+            if !e.is_dir() {
+                meta_parts.push(format_size(e.size));
+            }
+            meta_parts.push(format_timestamp_ms(e.modified_ms));
+
+            div()
+                .h(scaled_px(40.0))
+                .px(scaled_px(16.0))
+                .border_b_1()
+                .border_color(pal.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(scaled_px(12.0))
+                .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .flex()
-                        .flex_wrap()
-                        .gap(scaled_px(6.0))
-                        .pb(scaled_px(6.0))
-                        .children(other_items.into_iter().map(|(orig_idx, e)| {
-                            let selected = selection.contains(&e.path);
-                            let e_click = e.clone();
-                            let e_coll_p = e.path.clone();
-                            let thumb_o = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
-                            let dragged = make_dragged_paths(&e.path, e.category, thumb_o, selection, false);
-                            let pal_drag = *pal;
+                        .items_center()
+                        .gap(scaled_px(8.0))
+                        .child(
                             div()
-                                .id(("wall-o", orig_idx))
-                                .h(scaled_px(30.0))
-                                .px(scaled_px(10.0))
-                                .rounded(scaled_px(6.0))
-                                .bg(if selected { pal.selection } else { pal.input_bg })
-                                .border_1()
-                                .border_color(if selected { pal.selection_border } else { pal.line })
+                                .text_size(scaled_px(15.0))
+                                .text_color(pal.category_color(e.category))
+                                .child(pal.category_glyph(e.category)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .text_size(scaled_px(14.0))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(e.name.to_string()),
+                        )
+                        .when_some(render_tag_dots(&focus_tags, 8.0), |d, dots| d.child(dots)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(scaled_px(10.0))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(scaled_px(12.0))
+                                .text_color(pal.text_muted)
+                                .child(meta_parts.join(" · ")),
+                        )
+                        .child(
+                            div()
                                 .flex()
                                 .items_center()
-                                .gap(scaled_px(6.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover))
-                                .on_drag(
-                                    dragged,
-                                    move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
+                                .gap(scaled_px(4.0))
+                                .child(
+                                    icon_btn("gal-prev", "‹", false, !can_prev, pal).when(can_prev, |b| {
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.active_tab_mut().active_side = side;
+                                            this.move_list_cursor(-1, false, cx);
+                                        }))
+                                    }),
                                 )
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                                    this.handle_entry_mouse_down(
-                                        side,
-                                        None,
-                                        orig_idx,
-                                        &e_click,
-                                        ev.click_count,
-                                        ev.modifiers.shift,
-                                        ev.modifiers.control,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _w, cx| {
-                                    this.handle_entry_click_collapse(
-                                        side,
-                                        None,
-                                        orig_idx,
-                                        &e_coll_p,
-                                        ev.modifiers().shift,
-                                        ev.modifiers().control,
-                                        cx,
-                                    );
-                                }))
-                                .child(div().text_size(scaled_px(12.0)).text_color(pal.category_color(e.category)).child(pal.category_glyph(e.category)))
-                                .child(div().text_size(scaled_px(12.0)).text_color(pal.text).whitespace_nowrap().child(e.name.to_string()))
-                        })),
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_size(scaled_px(11.0))
+                                        .text_color(pal.text_subtle)
+                                        .child(format!("{}/{}", active_idx + 1, entries.len())),
+                                )
+                                .child(
+                                    icon_btn("gal-next", "›", false, !can_next, pal).when(can_next, |b| {
+                                        b.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.active_tab_mut().active_side = side;
+                                            this.move_list_cursor(1, false, cx);
+                                        }))
+                                    }),
+                                ),
+                        ),
                 )
-            })
-            .children(rows.into_iter().map(|row| {
+                .into_any_element()
+        });
+
+        let preview_stage = if self.preview.target.as_ref().map(|t| &t.path)
+            == focus_entry.as_ref().map(|e| &e.path)
+            && focus_entry.is_some()
+        {
+            render_preview_body(
+                &self.preview,
+                pal,
+                true,
+                Some(pdf_prev),
+                Some(pdf_next),
+                Some(open_ext),
+            )
+        } else if let Some(ref e) = focus_entry {
+            let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(scaled_px(12.0))
+                .p(scaled_px(24.0))
+                .child(if let Some(ri) = thumb {
+                    img(gpui::ImageSource::Render(ri))
+                        .max_h(scaled_px(420.0))
+                        .object_fit(ObjectFit::Contain)
+                        .rounded(scaled_px(8.0))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(scaled_px(96.0))
+                        .h(scaled_px(96.0))
+                        .rounded(scaled_px(16.0))
+                        .bg(pal.input_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(scaled_px(44.0))
+                        .text_color(pal.category_color(e.category))
+                        .child(pal.category_glyph(e.category))
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .text_size(scaled_px(12.0))
+                        .text_color(pal.text_muted)
+                        .child("按方向键切换，按空格全屏快览"),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        div()
+            .id(("gallery-root", if side == PaneSide::Left { 0usize } else { 1 }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .when_some(hero_header, |d, h| d.child(h))
+            .child(
                 div()
+                    .id("gallery-hero-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .p(scaled_px(18.0))
                     .flex()
                     .items_center()
-                    .gap(gpui::px(8.0))
-                    .children((row.start..row.end).enumerate().map(|(k, mi)| {
-                        let (orig_idx, e) = media_items[mi];
-                        let w_px = row.item_widths[k];
-                        let selected = selection.contains(&e.path);
+                    .justify_center()
+                    .child(div().w_full().max_w(scaled_px(920.0)).child(preview_stage)),
+            )
+            .child(
+                div()
+                    .id(("gallery-strip", if side == PaneSide::Left { 0usize } else { 1 }))
+                    .h(scaled_px(110.0))
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(pal.sidebar)
+                    .border_t_1()
+                    .border_color(pal.line)
+                    .overflow_x_scroll()
+                    .track_scroll(&strip_scroll)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        this.begin_marquee(
+                            side,
+                            ViewMode::Gallery,
+                            None,
+                            0.0,
+                            ev.position,
+                            ev.modifiers.shift,
+                            ev.modifiers.control,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .px(scaled_px(10.0))
+                    .py(scaled_px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(8.0))
+                    .children(entries.iter().take(400).enumerate().map(|(idx, e)| {
+                        let is_active = idx == active_idx;
+                        let selected = selection.contains(&e.path) || is_active;
                         let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
-                        let dur = e.media.map(|m| m.duration_ms).filter(|&d| d > 0);
+                        let item_tags = self.services.tags.tags_for(&e.path).to_vec();
                         let e_click = e.clone();
+                        let e_rclick = e.clone();
                         let e_coll_p = e.path.clone();
                         let dragged = make_dragged_paths(&e.path, e.category, thumb.clone(), selection, false);
                         let pal_drag = *pal;
 
                         div()
-                            .id(("wall-m", orig_idx))
+                            .id(("gal-tile", idx))
                             .relative()
-                            .w(gpui::px(w_px))
-                            .h(gpui::px(row.height))
-                            .rounded(scaled_px(6.0))
-                            .overflow_hidden()
-                            .bg(pal.input_bg)
-                            .border_2()
-                            .border_color(if selected { pal.accent } else { pal.line })
+                            .w(scaled_px(82.0))
+                            .h(scaled_px(92.0))
+                            .flex_shrink_0()
+                            .p(scaled_px(5.0))
+                            .rounded(scaled_px(7.0))
+                            .bg(if selected { pal.selection } else { pal.surface })
+                            .border_1()
+                            .border_color(if is_active {
+                                pal.accent
+                            } else if selected {
+                                pal.selection_border
+                            } else {
+                                pal.line
+                            })
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_between()
+                            .gap(scaled_px(4.0))
                             .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
                             .on_drag(
                                 dragged,
                                 move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
@@ -5430,7 +6112,7 @@ impl LumenWindow {
                                 this.handle_entry_mouse_down(
                                     side,
                                     None,
-                                    orig_idx,
+                                    idx,
                                     &e_click,
                                     ev.click_count,
                                     ev.modifiers.shift,
@@ -5443,46 +6125,73 @@ impl LumenWindow {
                                 this.handle_entry_click_collapse(
                                     side,
                                     None,
-                                    orig_idx,
+                                    idx,
                                     &e_coll_p,
                                     ev.modifiers().shift,
                                     ev.modifiers().control,
                                     cx,
                                 );
                             }))
-                            .child(if let Some(ri) = thumb {
-                                img(gpui::ImageSource::Render(ri))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
-                            } else {
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.active_tab_mut().active_side = side;
+                                if !this.active_pane().selection.contains(&e_rclick.path) {
+                                    this.active_pane_mut().select_single(idx);
+                                }
+                                let sel = this.active_pane().selected_entries();
+                                let dir_path = this.active_pane().location.as_path().cloned();
+                                let is_recycle_bin = matches!(this.active_pane().location, Location::RecycleBin);
+                                this.context_menu = Some(ContextMenuState {
+                                    x: ev.position.x.into(),
+                                    y: ev.position.y.into(),
+                                    target_entries: sel,
+                                    dir_path,
+                                    is_recycle_bin,
+                                });
+                                cx.notify();
+                            }))
+                            .child(
                                 div()
-                                    .size_full()
+                                    .w(scaled_px(68.0))
+                                    .h(scaled_px(60.0))
+                                    .rounded(scaled_px(5.0))
+                                    .bg(pal.input_bg)
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(scaled_px(22.0))
-                                    .text_color(pal.category_color(e.category))
-                                    .child(pal.category_glyph(e.category))
-                                    .into_any_element()
-                            })
-                            .when_some(dur, |b, dms| {
-                                b.child(
-                                    div()
-                                        .absolute()
-                                        .right(gpui::px(6.0))
-                                        .bottom(gpui::px(6.0))
-                                        .px(gpui::px(6.0))
-                                        .py(gpui::px(2.0))
-                                        .rounded(gpui::px(4.0))
-                                        .bg(pal.veil)
-                                        .text_size(gpui::px(11.0))
-                                        .text_color(pal.on_accent)
-                                        .child(format_duration_ms(dms)),
-                                )
-                            })
-                    }))
-            }))
+                                    .child(if let Some(ri) = thumb {
+                                        img(gpui::ImageSource::Render(ri))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .text_size(scaled_px(22.0))
+                                            .text_color(pal.category_color(e.category))
+                                            .child(pal.category_glyph(e.category))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(scaled_px(3.0))
+                                    .when_some(render_tag_dots(&item_tags, 5.0), |d, dots| d.child(dots))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(scaled_px(10.0))
+                                            .text_color(if is_active { pal.accent } else { pal.text_muted })
+                                            .truncate()
+                                            .child(e.name.to_string()),
+                                    ),
+                            )
+                    })),
+            )
             .into_any_element()
     }
 
@@ -5500,12 +6209,6 @@ impl LumenWindow {
         let columns_h_scroll = pane.columns_h_scroll.clone();
         let selection = pane.selection.clone();
         let sid = if side == PaneSide::Left { 0usize } else { 1 };
-        let show_inspector = self
-            .preview
-            .target
-            .as_ref()
-            .is_some_and(|e| !e.is_dir())
-            && !self.services.settings.preview_open;
         let thumbs_snap = self.services.thumbs.ready_snapshot();
 
         let col_elements: Vec<AnyElement> = pane
@@ -5524,6 +6227,7 @@ impl LumenWindow {
                 let item_count = entries_arc.len();
                 let selected_path = col.selected_path.clone();
                 let selection_arc = Arc::new(selection.clone());
+                let tags_col = Arc::new(self.services.tags.clone());
                 let thumbs_col = thumbs_snap.clone();
                 let pal_copy = *pal;
                 let ent_handle = cx.entity().clone();
@@ -5577,6 +6281,9 @@ impl LumenWindow {
                                     let e_click = e.clone();
                                     let e_coll_p = e.path.clone();
                                     let e_rclick = e.clone();
+                                    let e_spring_p = e.path.clone();
+                                    let is_dir_row = e.is_dir();
+                                    let row_tags = tags_col.tags_for(&e.path).to_vec();
                                     let thumb = thumbs_col.get(&e.path).cloned();
                                     let dragged = make_dragged_paths(
                                         &e.path,
@@ -5588,6 +6295,7 @@ impl LumenWindow {
                                     let ent_l = ent_handle.clone();
                                     let ent_c = ent_handle.clone();
                                     let ent_r = ent_handle.clone();
+                                    let ent_sp = ent_handle.clone();
 
                                     div()
                                         .id(("col-row", col_idx * 100_000 + idx))
@@ -5606,6 +6314,24 @@ impl LumenWindow {
                                             dragged,
                                             move |dp, _, _, cx| build_drag_badge(dp, pal_copy, cx),
                                         )
+                                        .when(is_dir_row, |d| {
+                                            d.on_drag_move::<DraggedPaths>(move |ev, _, cx| {
+                                                if ev.bounds.contains(&ev.event.position)
+                                                    && !ev.drag(cx).paths.contains(&e_spring_p)
+                                                {
+                                                    ent_sp.update(cx, |this, cx| {
+                                                        this.schedule_spring_open(
+                                                            SpringTarget::Dir {
+                                                                side,
+                                                                col_idx: Some(col_idx),
+                                                                path: e_spring_p.clone(),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                        })
                                         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
                                             ent_l.update(cx, |this, cx| {
                                                 this.handle_entry_mouse_down(
@@ -5687,15 +6413,23 @@ impl LumenWindow {
                                                     div()
                                                         .min_w_0()
                                                         .flex_1()
-                                                        .truncate()
-                                                        .text_size(scaled_px(13.0))
-                                                        .font_weight(if is_path_sel { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
-                                                        .text_color(if is_path_sel && is_active_col {
-                                                            pal_copy.accent
-                                                        } else {
-                                                            pal_copy.text
-                                                        })
-                                                        .child(e.name.to_string()),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(scaled_px(5.0))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(scaled_px(13.0))
+                                                                .font_weight(if is_path_sel { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                                                                .text_color(if is_path_sel && is_active_col {
+                                                                    pal_copy.accent
+                                                                } else {
+                                                                    pal_copy.text
+                                                                })
+                                                                .child(e.name.to_string()),
+                                                        )
+                                                        .when_some(render_tag_dots(&row_tags, 6.0), |d, dots| d.child(dots)),
                                                 ),
                                         )
                                         .when(e.is_dir(), |d| {
@@ -5718,7 +6452,7 @@ impl LumenWindow {
 
                 div()
                     .id(("miller-col", sid * 100 + col_idx))
-                    .w(scaled_px(244.0))
+                    .w(scaled_px(232.0))
                     .h_full()
                     .flex_shrink_0()
                     .bg(pal.surface)
@@ -5791,51 +6525,6 @@ impl LumenWindow {
             })
             .collect();
 
-        let inspector_col = if show_inspector {
-            let pdf_prev = {
-                let ent = cx.entity().clone();
-                Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
-                    ent.update(cx, |this, cx| this.step_pdf_page(-1, cx));
-                }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
-            };
-            let pdf_next = {
-                let ent = cx.entity().clone();
-                Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
-                    ent.update(cx, |this, cx| this.step_pdf_page(1, cx));
-                }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
-            };
-            let open_ext = {
-                let ent = cx.entity().clone();
-                Box::new(move |p: &Path, _w: &mut Window, cx: &mut gpui::App| {
-                    let p = p.to_path_buf();
-                    ent.update(cx, |this, cx| this.open_external_path(&p, cx));
-                }) as Box<dyn Fn(&Path, &mut Window, &mut gpui::App)>
-            };
-            Some(
-                div()
-                    .id(("miller-inspector", sid))
-                    .w(scaled_px(290.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(pal.sidebar)
-                    .border_r_1()
-                    .border_color(pal.line)
-                    .overflow_y_scroll()
-                    .p(scaled_px(12.0))
-                    .child(render_preview_body(
-                        &self.preview,
-                        pal,
-                        false,
-                        Some(pdf_prev),
-                        Some(pdf_next),
-                        Some(open_ext),
-                    ))
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
         div()
             .id(("miller-cols-wrap", sid))
             .size_full()
@@ -5845,7 +6534,6 @@ impl LumenWindow {
             .flex_row()
             .items_stretch()
             .children(col_elements)
-            .when_some(inspector_col, |d, ic| d.child(ic))
             .into_any_element()
     }
 
@@ -5861,7 +6549,7 @@ impl LumenWindow {
         let single = (menu.target_entries.len() == 1).then(|| menu.target_entries[0].clone());
         let hover = pal.wash;
 
-        let row = |id: &'static str, label: &'static str, danger: bool| {
+        let row = |id: &'static str, label: &str, danger: bool| {
             div()
                 .id(id)
                 .h(scaled_px(28.0))
@@ -5874,7 +6562,7 @@ impl LumenWindow {
                 .text_color(if danger { pal.danger } else { pal.text })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .child(label)
+                .child(label.to_owned())
         };
 
         let mut items: Vec<AnyElement> = Vec::new();
@@ -5905,6 +6593,99 @@ impl LumenWindow {
                     .into_any_element(),
             );
         } else if has_sel {
+            let tag_paths: Vec<PathBuf> = menu.target_entries.iter().map(|e| e.path.clone()).collect();
+            let any_tagged = tag_paths
+                .iter()
+                .any(|p| !self.services.tags.tags_for(p).is_empty());
+            items.push(
+                div()
+                    .px(scaled_px(10.0))
+                    .py(scaled_px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(scaled_px(11.0))
+                                    .text_color(pal.text_subtle)
+                                    .child("彩色标签"),
+                            )
+                            .when(any_tagged, |d| {
+                                let clr_paths = tag_paths.clone();
+                                d.child(
+                                    div()
+                                        .id("cm-tag-clr")
+                                        .px(scaled_px(5.0))
+                                        .py(scaled_px(1.0))
+                                        .rounded(scaled_px(4.0))
+                                        .text_size(scaled_px(10.0))
+                                        .text_color(pal.text_muted)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(pal.wash).text_color(pal.danger))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.services.tags.clear_tags_many(&clr_paths);
+                                            let _ = this.services.tags.save(&SharedServices::tags_file_path());
+                                            this.context_menu = None;
+                                            cx.notify();
+                                        }))
+                                        .child("清除"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(scaled_px(4.0))
+                            .children(ColorTag::ALL.into_iter().enumerate().map(|(ti, tag)| {
+                                let all_have = tag_paths
+                                    .iter()
+                                    .all(|p| self.services.tags.has_tag(p, tag));
+                                let tp = tag_paths.clone();
+                                div()
+                                    .id(("cm-tag", ti))
+                                    .w(scaled_px(20.0))
+                                    .h(scaled_px(20.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_1()
+                                    .border_color(if all_have { pal.text } else { pal.elevated })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.wash))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let added = this.services.tags.toggle_tag_many(&tp, tag);
+                                        let _ = this.services.tags.save(&SharedServices::tags_file_path());
+                                        this.context_menu = None;
+                                        this.push_toast(
+                                            if added {
+                                                format!("已添加{}标签", tag.label_zh())
+                                            } else {
+                                                format!("已取消{}标签", tag.label_zh())
+                                            },
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(scaled_px(13.0))
+                                            .h(scaled_px(13.0))
+                                            .rounded_full()
+                                            .bg(hex(tag.hex_color())),
+                                    )
+                            })),
+                    )
+                    .into_any_element(),
+            );
+            items.push(hairline_h(pal).into_any_element());
             if let Some(ref s) = single {
                 let s_open = s.clone();
                 items.push(
@@ -5985,6 +6766,18 @@ impl LumenWindow {
                     }))
                     .into_any_element(),
             );
+            if menu.dir_path.is_some() {
+                let n_sel = menu.target_entries.len();
+                let mkfold_lbl = format!("用所选项目新建文件夹 ({n_sel})");
+                items.push(
+                    row("cm-mkfold", &mkfold_lbl, false)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.execute_command(CommandId::NewFolderFromSelection, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
             let sel_paths: Vec<PathBuf> = menu.target_entries.iter().map(|e| e.path.clone()).collect();
             items.push(
                 row("cm-shelf", "加入暂存架", false)
@@ -6155,12 +6948,23 @@ impl LumenWindow {
             return None;
         }
         let hover = pal.wash;
-        let items: [(CommandId, &'static str); 7] = [
+        let filter_on = self.filter_bar_open;
+        let preview_on = self.services.settings.preview_open;
+        let is_dual = self.active_tab_ref().right.is_some();
+        let items: [(CommandId, &str); 9] = [
+            (
+                CommandId::ToggleDualPane,
+                if is_dual { "关闭双栏视图 (Ctrl+\\)" } else { "开启双栏并排 (Ctrl+\\)" },
+            ),
+            (CommandId::ToggleComparePanes, "双栏目录差异对比 (Alt+C)"),
+            (
+                CommandId::TogglePreviewPane,
+                if preview_on { "隐藏右侧预览 (Alt+P)" } else { "显示右侧预览 (Alt+P)" },
+            ),
+            (CommandId::ToggleShelf, "文件暂存架 (Alt+S)"),
             (CommandId::BatchRename, "批量重命名 (Ctrl+R)"),
             (CommandId::AnalyzeSpace, "磁盘空间分析"),
             (CommandId::FindDuplicates, "重复文件与空文件夹"),
-            (CommandId::ToggleShelf, "文件暂存架 (Alt+S)"),
-            (CommandId::ToggleComparePanes, "双栏目录对比 (Alt+C)"),
             (CommandId::SaveWorkspace, "保存当前工作区"),
             (CommandId::OpenInTerminal, "打开终端 (Alt+T)"),
         ];
@@ -6179,7 +6983,7 @@ impl LumenWindow {
                         .absolute()
                         .right(scaled_px(44.0))
                         .top(scaled_px(82.0))
-                        .w(scaled_px(210.0))
+                        .w(scaled_px(216.0))
                         .p(scaled_px(5.0))
                         .rounded(scaled_px(8.0))
                         .bg(pal.elevated)
@@ -6189,6 +6993,31 @@ impl LumenWindow {
                         .flex_col()
                         .gap(scaled_px(2.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("tm-flt")
+                                .h(scaled_px(28.0))
+                                .px(scaled_px(10.0))
+                                .rounded(scaled_px(5.0))
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .text_size(scaled_px(12.0))
+                                .text_color(pal.text)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tools_menu_open = false;
+                                    this.filter_bar_open = !this.filter_bar_open;
+                                    cx.notify();
+                                }))
+                                .child(if filter_on {
+                                    "收起类型筛选栏 (Ctrl+Shift+F)"
+                                } else {
+                                    "展开类型筛选栏 (Ctrl+Shift+F)"
+                                }),
+                        )
+                        .child(hairline_h(pal))
                         .children(items.into_iter().enumerate().map(|(i, (cid, lbl))| {
                             div()
                                 .id(("tm", i))
@@ -6370,18 +7199,38 @@ impl gpui::Render for LumenWindow {
         let has_right_pane = self.active_tab_ref().right.is_some();
         let preview_on = self.services.settings.preview_open;
         let shelf_on = self.shelf_open;
+        let active_vm = self.active_pane().view_mode;
+        let active_is_fs = matches!(self.active_pane().location, Location::Path(_));
+        let active_cols_len = self.active_pane().columns.len().max(1);
 
         let sidebar_px = if sidebar_on {
             self.services.settings.sidebar_width * scale_factor
         } else {
             0.0
         };
-        let preview_w_logical = self.services.settings.preview_width.max(360.0);
-        let preview_px = if preview_on {
-            preview_w_logical * scale_factor
+
+        // In Gallery mode, the large hero preview already occupies center stage, so only show a
+        // compact right drawer when File Shelf is open; in Columns mode, scale preview width
+        // dynamically by column depth (Finder-style: wide when shallow, compact when deep).
+        let show_side_preview = preview_on && (!(!has_right_pane && active_vm == ViewMode::Gallery));
+        let show_gallery_shelf_only =
+            !has_right_pane && active_vm == ViewMode::Gallery && shelf_on;
+
+        let preview_w_logical = if show_gallery_shelf_only {
+            288.0
+        } else if show_side_preview {
+            if !has_right_pane && active_vm == ViewMode::Columns && active_is_fs {
+                let workspace_w = ((vp_w - sidebar_px) / scale_factor).max(520.0);
+                let min_p = 268.0f32;
+                let max_p = (workspace_w - 232.0).max(min_p);
+                (workspace_w - (active_cols_len as f32) * 232.0).clamp(min_p, max_p)
+            } else {
+                self.services.settings.preview_width.max(320.0)
+            }
         } else {
             0.0
         };
+        let preview_px = preview_w_logical * scale_factor;
         let avail_w = (vp_w - sidebar_px - preview_px).max(300.0);
         let pane_content_w = if has_right_pane { avail_w * 0.5 } else { avail_w };
 
@@ -6399,26 +7248,8 @@ impl gpui::Render for LumenWindow {
             None
         };
 
-        let preview_panel = if preview_on {
-            let pdf_prev = {
-                let ent = cx.entity().clone();
-                Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
-                    ent.update(cx, |this, cx| this.step_pdf_page(-1, cx));
-                }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
-            };
-            let pdf_next = {
-                let ent = cx.entity().clone();
-                Box::new(move |_w: &mut Window, cx: &mut gpui::App| {
-                    ent.update(cx, |this, cx| this.step_pdf_page(1, cx));
-                }) as Box<dyn Fn(&mut Window, &mut gpui::App)>
-            };
-            let open_ext = {
-                let ent = cx.entity().clone();
-                Box::new(move |p: &Path, _w: &mut Window, cx: &mut gpui::App| {
-                    let p = p.to_path_buf();
-                    ent.update(cx, |this, cx| this.open_external_path(&p, cx));
-                }) as Box<dyn Fn(&Path, &mut Window, &mut gpui::App)>
-            };
+        let preview_panel = if show_side_preview || show_gallery_shelf_only {
+            let (pdf_prev, pdf_next, open_ext) = self.preview_callbacks(cx);
 
             let shelf_items = self.services.shelf.clone();
             let cur_dir = self.active_pane().location.as_path().cloned();
@@ -6430,10 +7261,11 @@ impl gpui::Render for LumenWindow {
                 let drag_wash = pal.accent_soft;
                 div()
                     .id("docked-shelf-box")
-                    .h(scaled_px(210.0))
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(pal.line)
+                    .when_else(
+                        show_side_preview,
+                        |d| d.h(scaled_px(210.0)).flex_shrink_0().border_t_1().border_color(pal.line),
+                        |d| d.flex_1().min_h_0(),
+                    )
                     .p(scaled_px(10.0))
                     .flex()
                     .flex_col()
@@ -6671,23 +7503,29 @@ impl gpui::Render for LumenWindow {
                     .border_color(pal.line)
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .id("preview-pane-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p(scaled_px(12.0))
-                            .child(render_preview_body(
-                                &self.preview,
-                                &pal,
-                                false,
-                                Some(pdf_prev),
-                                Some(pdf_next),
-                                Some(open_ext),
-                            )),
-                    )
-                    .child(docked_shelf),
+                    .when(show_side_preview, |d| {
+                        d.child(
+                            div()
+                                .id("preview-pane-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(scaled_px(12.0))
+                                .child(render_preview_body(
+                                    &self.preview,
+                                    &pal,
+                                    false,
+                                    Some(pdf_prev),
+                                    Some(pdf_next),
+                                    Some(open_ext),
+                                )),
+                        )
+                    })
+                    .child(if show_gallery_shelf_only {
+                        div().flex_1().min_h_0().flex().flex_col().child(docked_shelf).into_any_element()
+                    } else {
+                        docked_shelf
+                    }),
             )
         } else {
             None
@@ -6773,6 +7611,7 @@ impl gpui::Render for LumenWindow {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.clear_spring_open();
                 if this.marquee.take().is_some() {
                     this.update_preview_for_selection(cx);
                     cx.notify();
@@ -6834,6 +7673,8 @@ fn parse_saved_location(s: &str) -> Location {
         Location::Home
     } else if s == "lumen://recycle-bin" {
         Location::RecycleBin
+    } else if let Some(t) = s.strip_prefix("tag://").and_then(ColorTag::from_key_name) {
+        Location::Tag(t)
     } else if let Some(q) = s.strip_prefix("search://") {
         Location::GlobalSearch {
             query: q.to_owned(),
@@ -6853,6 +7694,10 @@ fn location_breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
     match loc {
         Location::Home => vec![("主页".into(), Location::Home)],
         Location::RecycleBin => vec![("回收站".into(), Location::RecycleBin)],
+        Location::Tag(t) => vec![
+            ("主页".into(), Location::Home),
+            (format!("{}标签", t.label_zh()), Location::Tag(*t)),
+        ],
         Location::GlobalSearch { query, .. } => vec![
             ("主页".into(), Location::Home),
             (format!("全盘搜索：{query}"), loc.clone()),

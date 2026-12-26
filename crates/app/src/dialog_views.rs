@@ -1423,10 +1423,10 @@ pub fn render_active_dialog(
                         .child(
                             div().flex().items_center().gap(scaled_px(6.0)).children(
                                 [
+                                    (lumen_core::ViewMode::Grid, "图标"),
+                                    (lumen_core::ViewMode::Details, "列表"),
                                     (lumen_core::ViewMode::Columns, "分栏"),
-                                    (lumen_core::ViewMode::Details, "详情"),
-                                    (lumen_core::ViewMode::Grid, "网格"),
-                                    (lumen_core::ViewMode::PhotoWall, "照片墙"),
+                                    (lumen_core::ViewMode::Gallery, "画廊"),
                                 ]
                                 .into_iter()
                                 .enumerate()

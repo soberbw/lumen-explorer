@@ -137,6 +137,6 @@ pub fn default_conflict_choice() -> ConflictAction {
 }
 
 #[allow(dead_code)]
-pub fn view_mode_list() -> [ViewMode; 3] {
-    [ViewMode::Details, ViewMode::Grid, ViewMode::PhotoWall]
+pub fn view_mode_list() -> [ViewMode; 4] {
+    [ViewMode::Grid, ViewMode::Details, ViewMode::Columns, ViewMode::Gallery]
 }

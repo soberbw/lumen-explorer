@@ -10,10 +10,11 @@ use lumen_core::history::{Location, NavHistory};
 use lumen_core::pinyin::NameMatcher;
 use lumen_core::sort::sort_entries;
 use lumen_core::undo::UndoStack;
-use lumen_core::{AspectFilter, Entry, EntryKind, FileCategory, FilterSpec, SortSpec, ViewMode};
+use lumen_core::{AspectFilter, Entry, EntryKind, FileCategory, FilterSpec, SortSpec, TagStore, ViewMode};
 use lumen_formats::archive::ArchiveEntryInfo;
 use lumen_index::GlobalIndex;
 use lumen_platform::drives::DriveInfo;
+use lumen_platform::paths::app_data_dir;
 use lumen_platform::thumbs::ThumbnailRgba;
 use lumen_platform::transfer::{TransferControl, TransferOp};
 
@@ -131,6 +132,11 @@ pub struct PaneState {
     pub cancel_flag: Arc<AtomicBool>,
     pub list_scroll: UniformListScrollHandle,
     pub grid_scroll: ScrollHandle,
+    pub gallery_strip_scroll: ScrollHandle,
+    pub expanded_dirs: HashSet<PathBuf>,
+    pub expanded_children: HashMap<PathBuf, Vec<Entry>>,
+    pub expanded_loading: HashSet<PathBuf>,
+    pub detail_rows: Vec<(usize, Entry)>,
     pub columns: Vec<ColumnNode>,
     pub active_col: usize,
     pub columns_h_scroll: ScrollHandle,
@@ -166,6 +172,11 @@ impl PaneState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: ScrollHandle::new(),
+            gallery_strip_scroll: ScrollHandle::new(),
+            expanded_dirs: HashSet::new(),
+            expanded_children: HashMap::new(),
+            expanded_loading: HashSet::new(),
+            detail_rows: Vec::new(),
             columns: Vec::new(),
             active_col: 0,
             columns_h_scroll: ScrollHandle::new(),
@@ -176,14 +187,12 @@ impl PaneState {
         }
     }
 
-    pub fn recompute_visible(&mut self) {
-        let prev_selected = self.selection.clone();
+    fn filter_and_sort_slice(&self, raw: &[Entry], apply_compare: bool) -> Vec<Entry> {
         let query = self.filter.query.trim();
         let has_query = !query.is_empty();
         let mut matcher = has_query.then(|| NameMatcher::new(query));
 
-        let mut filtered: Vec<(u32, Entry)> = self
-            .raw_entries
+        let mut filtered: Vec<(u32, Entry)> = raw
             .iter()
             .filter_map(|e| {
                 if !self.filter.show_hidden && e.is_hidden() {
@@ -205,7 +214,7 @@ impl PaneState {
                         return None;
                     }
                 }
-                if self.compare_only_diffs {
+                if apply_compare && self.compare_only_diffs {
                     if let Some(ref marks) = self.compare_marks {
                         if marks.get(&e.name.to_lowercase()) == Some(&DiffKind::Identical) {
                             return None;
@@ -225,23 +234,81 @@ impl PaneState {
                 b.0.cmp(&a.0)
                     .then_with(|| lumen_core::sort::compare_entries(&a.1, &b.1, self.sort))
             });
-            self.visible_entries = filtered.into_iter().map(|(_, e)| e).collect();
+            filtered.into_iter().map(|(_, e)| e).collect()
         } else {
             let mut plain: Vec<Entry> = filtered.into_iter().map(|(_, e)| e).collect();
             sort_entries(&mut plain, self.sort);
-            self.visible_entries = plain;
+            plain
         }
+    }
 
-        // Preserve valid selection across refreshes/filters
-        let valid_paths: HashSet<&PathBuf> = self.visible_entries.iter().map(|e| &e.path).collect();
+    pub fn recompute_visible(&mut self) {
+        let prev_selected = self.selection.clone();
+        self.visible_entries = self.filter_and_sort_slice(&self.raw_entries, true);
+        self.rebuild_detail_rows_inner(&prev_selected);
+    }
+
+    pub fn rebuild_detail_rows(&mut self) {
+        let prev_selected = self.selection.clone();
+        self.rebuild_detail_rows_inner(&prev_selected);
+    }
+
+    fn rebuild_detail_rows_inner(&mut self, prev_selected: &HashSet<PathBuf>) {
+        let mut out: Vec<(usize, Entry)> = Vec::with_capacity(self.visible_entries.len());
+        let top = self.visible_entries.clone();
+        for e in top {
+            self.push_detail_subtree(&e, 0, &mut out);
+        }
+        self.detail_rows = out;
+
+        let mut valid_paths: HashSet<&PathBuf> = self.visible_entries.iter().map(|e| &e.path).collect();
+        if self.view_mode == ViewMode::Details {
+            for (_, e) in &self.detail_rows {
+                valid_paths.insert(&e.path);
+            }
+        }
         self.selection.retain(|p| valid_paths.contains(p));
         if self.selection.is_empty() && !prev_selected.is_empty() {
             self.cursor_idx = None;
         }
+        let max_len = self.list_len();
         if let Some(cur) = self.cursor_idx {
-            if cur >= self.visible_entries.len() {
-                self.cursor_idx = self.visible_entries.len().checked_sub(1);
+            if cur >= max_len {
+                self.cursor_idx = max_len.checked_sub(1);
             }
+        }
+    }
+
+    fn push_detail_subtree(&self, entry: &Entry, depth: usize, out: &mut Vec<(usize, Entry)>) {
+        out.push((depth, entry.clone()));
+        if depth >= 6 || !entry.is_dir() || !self.expanded_dirs.contains(&entry.path) {
+            return;
+        }
+        if let Some(raw_children) = self.expanded_children.get(&entry.path) {
+            let children = self.filter_and_sort_slice(raw_children, false);
+            for child in children {
+                self.push_detail_subtree(&child, depth + 1, out);
+            }
+        }
+    }
+
+    fn use_detail_rows(&self) -> bool {
+        self.view_mode == ViewMode::Details && !self.detail_rows.is_empty()
+    }
+
+    pub fn list_len(&self) -> usize {
+        if self.use_detail_rows() {
+            self.detail_rows.len()
+        } else {
+            self.visible_entries.len()
+        }
+    }
+
+    pub fn list_entry(&self, idx: usize) -> Option<&Entry> {
+        if self.use_detail_rows() {
+            self.detail_rows.get(idx).map(|(_, e)| e)
+        } else {
+            self.visible_entries.get(idx)
         }
     }
 
@@ -270,6 +337,14 @@ impl PaneState {
                 }
             }
         }
+        if self.use_detail_rows() {
+            return self
+                .detail_rows
+                .iter()
+                .filter(|(_, e)| self.selection.contains(&e.path))
+                .map(|(_, e)| e.clone())
+                .collect();
+        }
         self.visible_entries
             .iter()
             .filter(|e| self.selection.contains(&e.path))
@@ -290,6 +365,17 @@ impl PaneState {
                 }
             }
         }
+        if self.use_detail_rows() {
+            return self
+                .cursor_idx
+                .and_then(|i| self.detail_rows.get(i).map(|(_, e)| e))
+                .or_else(|| {
+                    self.detail_rows
+                        .iter()
+                        .find(|(_, e)| self.selection.contains(&e.path))
+                        .map(|(_, e)| e)
+                });
+        }
         self.cursor_idx
             .and_then(|i| self.visible_entries.get(i))
             .or_else(|| self.visible_entries.iter().find(|e| self.selection.contains(&e.path)))
@@ -306,17 +392,17 @@ impl PaneState {
 
     pub fn select_single(&mut self, idx: usize) {
         self.selection.clear();
-        if let Some(e) = self.visible_entries.get(idx) {
-            self.selection.insert(e.path.clone());
+        if let Some(path) = self.list_entry(idx).map(|e| e.path.clone()) {
+            self.selection.insert(path);
             self.cursor_idx = Some(idx);
             self.anchor_idx = Some(idx);
         }
     }
 
     pub fn toggle_select(&mut self, idx: usize) {
-        if let Some(e) = self.visible_entries.get(idx) {
-            if !self.selection.remove(&e.path) {
-                self.selection.insert(e.path.clone());
+        if let Some(path) = self.list_entry(idx).map(|e| e.path.clone()) {
+            if !self.selection.remove(&path) {
+                self.selection.insert(path);
             }
             self.cursor_idx = Some(idx);
             self.anchor_idx = Some(idx);
@@ -324,13 +410,14 @@ impl PaneState {
     }
 
     pub fn range_select(&mut self, idx: usize) {
-        let anchor = self.anchor_idx.unwrap_or(idx).min(self.visible_entries.len().saturating_sub(1));
+        let len = self.list_len();
+        let anchor = self.anchor_idx.unwrap_or(idx).min(len.saturating_sub(1));
         let lo = anchor.min(idx);
-        let hi = anchor.max(idx).min(self.visible_entries.len().saturating_sub(1));
+        let hi = anchor.max(idx).min(len.saturating_sub(1));
         self.selection.clear();
         for i in lo..=hi {
-            if let Some(e) = self.visible_entries.get(i) {
-                self.selection.insert(e.path.clone());
+            if let Some(path) = self.list_entry(i).map(|e| e.path.clone()) {
+                self.selection.insert(path);
             }
         }
         self.cursor_idx = Some(idx);
@@ -343,6 +430,10 @@ impl PaneState {
                 for e in &col.entries {
                     self.selection.insert(e.path.clone());
                 }
+            }
+        } else if self.use_detail_rows() {
+            for (_, e) in &self.detail_rows {
+                self.selection.insert(e.path.clone());
             }
         } else {
             for e in &self.visible_entries {
@@ -413,6 +504,7 @@ pub struct SharedServices {
     pub dir_size_pending: HashSet<PathBuf>,
     pub media_pending: HashSet<PathBuf>,
     pub shelf: Vec<PathBuf>,
+    pub tags: TagStore,
     pub jobs: Vec<ActiveTransferJob>,
     pub next_id: u64,
 }
@@ -422,6 +514,7 @@ impl SharedServices {
         let index = Arc::new(GlobalIndex::new());
         index.load_or_build_async(None);
         let drives = lumen_platform::drives::list_drives();
+        let tags = TagStore::load(&Self::tags_file_path());
         Self {
             index,
             undo: UndoStack::default(),
@@ -432,9 +525,14 @@ impl SharedServices {
             dir_size_pending: HashSet::new(),
             media_pending: HashSet::new(),
             shelf: Vec::new(),
+            tags,
             jobs: Vec::new(),
             next_id: 1,
         }
+    }
+
+    pub fn tags_file_path() -> PathBuf {
+        app_data_dir().join("tags.json")
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -599,5 +697,49 @@ mod tests {
         pane.toggle_select(2);
         assert_eq!(pane.selection.len(), 2);
         assert!(!pane.selection.contains(&dir.join("2.txt")));
+    }
+
+    #[test]
+    fn details_tree_expansion_flattens_and_supports_cross_level_selection() {
+        let dir = PathBuf::from(r"C:\Dir");
+        let sub = dir.join("sub");
+        let settings = AppSettings::default();
+        let mut pane = PaneState::new(Location::Path(dir.clone()), &settings);
+        pane.view_mode = ViewMode::Details;
+        pane.raw_entries = vec![
+            Entry {
+                name: Arc::from("sub"),
+                display_name: None,
+                ext: Arc::from(""),
+                path: sub.clone(),
+                kind: EntryKind::Dir,
+                category: FileCategory::Folder,
+                size: 0,
+                modified_ms: 0,
+                created_ms: 0,
+                attrs: 0x10,
+                media: None,
+                computed_dir_size: None,
+            },
+            mk_entry(&dir, "root.txt"),
+        ];
+        pane.expanded_dirs.insert(sub.clone());
+        pane.expanded_children.insert(
+            sub.clone(),
+            vec![mk_entry(&sub, "inner_a.txt"), mk_entry(&sub, "inner_b.txt")],
+        );
+        pane.recompute_visible();
+
+        assert_eq!(pane.detail_rows.len(), 4);
+        assert_eq!(pane.detail_rows[0].0, 0);
+        assert_eq!(pane.detail_rows[1].0, 1);
+        assert_eq!(pane.detail_rows[2].0, 1);
+        assert_eq!(pane.detail_rows[3].0, 0);
+
+        pane.select_single(1);
+        pane.range_select(3);
+        assert_eq!(pane.selection.len(), 3);
+        assert!(pane.selection.contains(&sub.join("inner_a.txt")));
+        assert!(pane.selection.contains(&dir.join("root.txt")));
     }
 }

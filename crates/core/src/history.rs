@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::tags::ColorTag;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Location {
     Home,
@@ -15,6 +17,7 @@ pub enum Location {
         query: String,
         scope: Option<PathBuf>,
     },
+    Tag(ColorTag),
 }
 
 impl Location {
@@ -22,6 +25,7 @@ impl Location {
         match self {
             Self::Home => "主页".to_owned(),
             Self::RecycleBin => "回收站".to_owned(),
+            Self::Tag(t) => format!("{}标签", t.label_zh()),
             Self::Path(p) => p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -67,6 +71,7 @@ impl Location {
                 }
             }
             Self::GlobalSearch { query, .. } => format!("search://{query}"),
+            Self::Tag(t) => format!("tag://{}", t.key_name()),
         }
     }
 

@@ -106,7 +106,7 @@ fn do_install(install_dir: &Path, create_shortcuts: bool, register_uninstall: bo
             "$k = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Lumen'; \
              New-Item -Path $k -Force | Out-Null; \
              Set-ItemProperty -Path $k -Name DisplayName -Value 'Lumen 文件资源管理器'; \
-             Set-ItemProperty -Path $k -Name DisplayVersion -Value '0.1.3'; \
+             Set-ItemProperty -Path $k -Name DisplayVersion -Value '0.2.0'; \
              Set-ItemProperty -Path $k -Name Publisher -Value 'Lumen Contributors'; \
              Set-ItemProperty -Path $k -Name InstallLocation -Value '{dir_s}'; \
              Set-ItemProperty -Path $k -Name DisplayIcon -Value '{exe_s}'; \
@@ -180,7 +180,7 @@ fn main() {
 
     if !silent
         && !msg_confirm(
-            "安装 Lumen 文件资源管理器 v0.1.3",
+            "安装 Lumen 文件资源管理器 v0.2.0",
             &format!(
                 "将安装轻量级现代文件资源管理器 Lumen 到用户目录：\n\n{}\n\n• 不更改系统默认文件关联或接管 Shell\n• 随时可通过“应用和功能”完全卸载",
                 install_dir.display()

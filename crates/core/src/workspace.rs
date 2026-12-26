@@ -9,17 +9,18 @@ pub enum ViewMode {
     #[default]
     Details,
     Grid,
-    PhotoWall,
     Columns,
+    #[serde(alias = "PhotoWall")]
+    Gallery,
 }
 
 impl ViewMode {
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Details => "详情列表",
-            Self::Grid => "图标网格",
-            Self::PhotoWall => "比例照片墙",
+            Self::Details => "列表视图",
+            Self::Grid => "图标视图",
             Self::Columns => "分栏视图",
+            Self::Gallery => "画廊视图",
         }
     }
 }
@@ -115,6 +116,17 @@ impl Default for ColumnPrefs {
             size_width: 96.0,
             media_width: 120.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_photowall_deserializes_as_gallery() {
+        let vm: ViewMode = serde_json::from_str("\"PhotoWall\"").unwrap();
+        assert_eq!(vm, ViewMode::Gallery);
     }
 }
 
