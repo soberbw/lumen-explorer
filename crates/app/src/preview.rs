@@ -257,9 +257,7 @@ fn preview_image_box(
         .overflow_hidden()
         .child(
             img(gpui::ImageSource::Render(ri))
-                .max_w_full()
-                .max_h_full()
-                .h(box_h - pad * 2.0)
+                .size_full()
                 .object_fit(ObjectFit::Contain),
         )
         .into_any_element()
@@ -269,6 +267,7 @@ pub fn render_preview_body(
     state: &PreviewState,
     pal: &ThemePalette,
     large: bool,
+    max_media_h: Option<f32>,
     on_pdf_prev: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_pdf_next: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_open_external: Option<Box<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
@@ -284,7 +283,8 @@ pub fn render_preview_body(
         .into_any_element();
     };
 
-    let media_max_h = if large { scaled_px(560.0) } else { scaled_px(200.0) };
+    let media_h_val = max_media_h.unwrap_or(if large { 580.0 } else { 320.0 });
+    let media_max_h = scaled_px(media_h_val);
 
     let content_block = match &state.content {
         PreviewContent::Empty => div().into_any_element(),
@@ -464,7 +464,7 @@ pub fn render_preview_body(
                     div()
                         .id("code-preview-scroll")
                         .w_full()
-                        .max_h(if large { scaled_px(560.0) } else { scaled_px(260.0) })
+                        .max_h(media_max_h)
                         .overflow_y_scroll()
                         .p(scaled_px(8.0))
                         .rounded(scaled_px(6.0))
@@ -517,7 +517,7 @@ pub fn render_preview_body(
             .child(
                 div()
                     .id("archive-preview-list")
-                    .max_h(if large { scaled_px(520.0) } else { scaled_px(240.0) })
+                    .max_h(media_max_h)
                     .overflow_y_scroll()
                     .rounded(scaled_px(6.0))
                     .bg(pal.input_bg)

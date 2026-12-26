@@ -41,22 +41,27 @@ pub fn adaptive_window_size(avail_w: f32, avail_h: f32) -> (f32, f32) {
     let aw = avail_w.max(800.0);
     let ah = avail_h.max(540.0);
     let ratio_w = if aw <= 1440.0 {
-        0.86
-    } else if aw <= 1800.0 {
-        0.80
+        0.78
+    } else if aw <= 1960.0 {
+        0.68
     } else {
-        0.76
+        0.58
     };
-    let ratio_h = if ah <= 860.0 { 0.86 } else { 0.82 };
-    let aspect_cap_w = (ah * 1.68).clamp(1320.0, 2000.0);
-    let max_fit_w = (aw - 32.0).max(760.0);
-    let max_fit_h = (ah - 24.0).max(500.0);
+    let ratio_h = if ah <= 860.0 {
+        0.82
+    } else if ah <= 1120.0 {
+        0.74
+    } else {
+        0.65
+    };
+    let max_fit_w = (aw - 36.0).max(760.0);
+    let max_fit_h = (ah - 28.0).max(500.0);
     let w = (aw * ratio_w)
-        .clamp(780.0, aspect_cap_w)
+        .clamp(1040.0, 1520.0)
         .min(max_fit_w)
         .round();
     let h = (ah * ratio_h)
-        .clamp(540.0, 1240.0)
+        .clamp(610.0, 930.0)
         .min(max_fit_h)
         .round();
     (w, h)
@@ -225,23 +230,23 @@ mod tests {
     fn adaptive_window_size_scales_across_common_resolutions() {
         // 768p laptop: roomy without overflowing usable bounds
         let (w768, h768) = adaptive_window_size(1366.0, 728.0);
-        assert!(w768 >= 1100.0 && w768 <= 1334.0);
-        assert!(h768 >= 600.0 && h768 <= 704.0);
+        assert!(w768 >= 1040.0 && w768 <= 1330.0);
+        assert!(h768 >= 600.0 && h768 <= 700.0);
 
         // 1080p @ 125% DPI (1536 x 824 logical usable)
         let (w125, h125) = adaptive_window_size(1536.0, 824.0);
-        assert!(w125 >= 1200.0 && w125 <= 1500.0);
-        assert!(h125 >= 680.0 && h125 <= 800.0);
+        assert!(w125 >= 1040.0 && w125 <= 1360.0);
+        assert!(h125 >= 650.0 && h125 <= 796.0);
 
         // 1080p @ 100% DPI (1920 x 1040)
         let (w1080, h1080) = adaptive_window_size(1920.0, 1040.0);
-        assert!(w1080 >= 1420.0 && w1080 <= 1650.0);
-        assert!(h1080 >= 820.0 && h1080 <= 960.0);
+        assert!(w1080 >= 1240.0 && w1080 <= 1460.0);
+        assert!(h1080 >= 730.0 && h1080 <= 860.0);
 
-        // 4K @ 150% DPI (2560 x 1392 logical usable)
+        // 4K @ 150% DPI (2560 x 1392 logical usable) -> balanced ~1485 x 905
         let (w4k, h4k) = adaptive_window_size(2560.0, 1392.0);
-        assert!(w4k >= 1880.0 && w4k <= 2000.0);
-        assert!(h4k >= 1100.0 && h4k <= 1220.0);
+        assert!(w4k >= 1420.0 && w4k <= 1560.0);
+        assert!(h4k >= 860.0 && h4k <= 950.0);
 
         // Undersized legacy save without user_resized upgrades automatically on 4K
         let legacy_tiny = WindowBoundsPref {

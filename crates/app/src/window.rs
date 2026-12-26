@@ -1320,11 +1320,7 @@ impl LumenWindow {
 
         self.preview.content = PreviewContent::Loading(entry.shown_name().to_owned());
         let dark = ThemePalette::current().dark;
-        let max_px = if matches!(self.dialog, Some(DialogKind::QuickLook)) {
-            1280
-        } else {
-            520
-        };
+        let max_px = 1280;
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
@@ -5979,6 +5975,7 @@ impl LumenWindow {
                 &self.preview,
                 pal,
                 true,
+                Some(580.0),
                 Some(pdf_prev),
                 Some(pdf_next),
                 Some(open_ext),
@@ -7508,6 +7505,9 @@ impl gpui::Render for LumenWindow {
                     .flex()
                     .flex_col()
                     .when(show_side_preview, |d| {
+                        let shelf_h = if shelf_on { 210.0 } else { 32.0 };
+                        let avail_pv_h = (vp_h / scale_factor - 108.0 - shelf_h).max(300.0);
+                        let media_h_hint = (avail_pv_h - 190.0).clamp(240.0, 740.0);
                         d.child(
                             div()
                                 .id("preview-pane-scroll")
@@ -7519,6 +7519,7 @@ impl gpui::Render for LumenWindow {
                                     &self.preview,
                                     &pal,
                                     false,
+                                    Some(media_h_hint),
                                     Some(pdf_prev),
                                     Some(pdf_next),
                                     Some(open_ext),

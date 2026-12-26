@@ -20,7 +20,7 @@ use crate::window::LumenWindow;
 pub fn render_active_dialog(
     win: &mut LumenWindow,
     pal: &ThemePalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<LumenWindow>,
 ) -> Option<AnyElement> {
     let dlg = win.dialog.clone()?;
@@ -59,10 +59,14 @@ pub fn render_active_dialog(
                 }) as Box<dyn Fn(&std::path::Path, &mut Window, &mut gpui::App)>
             };
 
+            let vp_h: f32 = window.viewport_size().height.into();
+            let scale_f = (win.services.settings.scale_pct as f32 / 100.0).max(0.5);
+            let ql_h = ((vp_h / scale_f) * 0.66).clamp(400.0, 860.0);
             let preview_el = render_preview_body(
                 &win.preview,
                 pal,
                 true,
+                Some(ql_h),
                 Some(pdf_prev),
                 Some(pdf_next),
                 Some(open_ext),
