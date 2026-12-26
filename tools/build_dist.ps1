@@ -21,7 +21,7 @@ Copy-Item $ReleaseExe (Join-Path $PortableDir 'lumen.exe')
 Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $PortableDir 'LICENSE.txt')
 Set-Content -Path (Join-Path $PortableDir 'portable.flag') -Value '' -Encoding ASCII
 Set-Content -Path (Join-Path $PortableDir 'README.txt') -Encoding UTF8 -Value @"
-Lumen 文件资源管理器 v0.1.2 (绿色便携版)
+Lumen 文件资源管理器 v0.1.3 (绿色便携版)
 
 使用方法：
 1. 直接双击运行 lumen.exe 即可。

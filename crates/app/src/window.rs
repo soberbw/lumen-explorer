@@ -114,50 +114,173 @@ struct MarqueeState {
 struct DraggedPaths {
     paths: Vec<PathBuf>,
     from_shelf: bool,
+    primary_category: FileCategory,
+    preview_thumb: Option<Arc<gpui::RenderImage>>,
 }
 
 struct DragBadge {
     label: SharedString,
+    sublabel: Option<SharedString>,
+    count: usize,
+    category: FileCategory,
+    thumb: Option<Arc<gpui::RenderImage>>,
     pal: ThemePalette,
 }
 
 impl gpui::Render for DragBadge {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let icon_el = if let Some(ri) = self.thumb.clone() {
+            img(gpui::ImageSource::Render(ri))
+                .w(scaled_px(28.0))
+                .h(scaled_px(28.0))
+                .rounded(scaled_px(4.0))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            div()
+                .text_size(scaled_px(18.0))
+                .text_color(self.pal.category_color(self.category))
+                .child(self.pal.category_glyph(self.category))
+                .into_any_element()
+        };
+
         div()
-            .px(scaled_px(10.0))
-            .py(scaled_px(5.0))
-            .rounded(scaled_px(6.0))
+            .px(scaled_px(9.0))
+            .py(scaled_px(6.0))
+            .rounded(scaled_px(8.0))
             .bg(self.pal.elevated)
             .border_1()
             .border_color(self.pal.accent)
-            .text_size(scaled_px(12.0))
-            .font_weight(FW_MEDIUM)
-            .text_color(self.pal.text)
-            .whitespace_nowrap()
-            .child(self.label.clone())
+            .flex()
+            .items_center()
+            .gap(scaled_px(8.0))
+            .child(
+                div()
+                    .relative()
+                    .w(scaled_px(34.0))
+                    .h(scaled_px(34.0))
+                    .flex_shrink_0()
+                    .rounded(scaled_px(6.0))
+                    .bg(self.pal.input_bg)
+                    .border_1()
+                    .border_color(self.pal.line)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_el)
+                    .when(self.count > 1, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(scaled_px(-5.0))
+                                .right(scaled_px(-5.0))
+                                .min_w(scaled_px(18.0))
+                                .h(scaled_px(18.0))
+                                .px(scaled_px(5.0))
+                                .rounded(scaled_px(9.0))
+                                .bg(self.pal.accent)
+                                .text_size(scaled_px(10.0))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(self.pal.on_accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
+                                .child(self.count.to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(scaled_px(210.0))
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(1.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .whitespace_nowrap()
+                            .text_size(scaled_px(12.0))
+                            .font_weight(FW_MEDIUM)
+                            .text_color(self.pal.text)
+                            .child(self.label.clone()),
+                    )
+                    .when_some(self.sublabel.clone(), |d, sub| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .whitespace_nowrap()
+                                .text_size(scaled_px(10.0))
+                                .text_color(self.pal.text_muted)
+                                .child(sub),
+                        )
+                    }),
+            )
     }
 }
 
 fn drag_paths_for(entry_path: &Path, selection: &HashSet<PathBuf>) -> Vec<PathBuf> {
     if selection.contains(entry_path) && selection.len() > 1 {
-        selection.iter().cloned().collect()
+        let mut out = Vec::with_capacity(selection.len());
+        out.push(entry_path.to_path_buf());
+        for p in selection {
+            if p != entry_path {
+                out.push(p.clone());
+            }
+        }
+        out
     } else {
         vec![entry_path.to_path_buf()]
     }
 }
 
+fn make_dragged_paths(
+    entry_path: &Path,
+    category: FileCategory,
+    preview_thumb: Option<Arc<gpui::RenderImage>>,
+    selection: &HashSet<PathBuf>,
+    from_shelf: bool,
+) -> DraggedPaths {
+    DraggedPaths {
+        paths: drag_paths_for(entry_path, selection),
+        from_shelf,
+        primary_category: category,
+        preview_thumb,
+    }
+}
+
 fn build_drag_badge(dp: &DraggedPaths, pal: ThemePalette, cx: &mut gpui::App) -> gpui::Entity<DragBadge> {
-    let label: SharedString = if dp.paths.len() > 1 {
-        format!("拖动 {} 个项目", dp.paths.len()).into()
+    let count = dp.paths.len().max(1);
+    let first_name = dp
+        .paths
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "文件".to_owned());
+    let (label, sublabel): (SharedString, Option<SharedString>) = if count > 1 {
+        (
+            format!("拖动 {count} 个项目").into(),
+            Some(first_name.into()),
+        )
     } else {
+        (first_name.into(), None)
+    };
+    let thumb = dp.preview_thumb.clone().or_else(|| {
         dp.paths
             .first()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "文件".to_owned())
-            .into()
-    };
-    cx.new(|_| DragBadge { label, pal })
+            .filter(|p| p.exists())
+            .and_then(|p| extract_shell_icon(p, 40))
+            .and_then(|rgba| crate::state::rgba_to_render_image(&rgba))
+    });
+    cx.new(|_| DragBadge {
+        label,
+        sublabel,
+        count,
+        category: dp.primary_category,
+        thumb,
+        pal,
+    })
 }
 
 impl Focusable for LumenWindow {
@@ -4788,8 +4911,14 @@ impl LumenWindow {
                         let e_click = e.clone();
                         let e_rclick = e.clone();
                         let e_coll_p = e.path.clone();
-                        let drag_paths = drag_paths_for(&e.path, selection_arc.as_ref());
                         let thumb = thumbs_snap.get(&e.path).cloned();
+                        let dragged = make_dragged_paths(
+                            &e.path,
+                            e.category,
+                            thumb.clone(),
+                            selection_arc.as_ref(),
+                            false,
+                        );
                         let ent_l = ent_handle.clone();
                         let ent_c = ent_handle.clone();
                         let ent_r = ent_handle.clone();
@@ -4812,7 +4941,7 @@ impl LumenWindow {
                             .text_size(scaled_px(13.0))
                             .hover(|s| s.bg(pal_copy.wash))
                             .on_drag(
-                                DraggedPaths { paths: drag_paths, from_shelf: false },
+                                dragged,
                                 move |dp, _, _, cx| build_drag_badge(dp, pal_copy, cx),
                             )
                             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -5067,7 +5196,7 @@ impl LumenWindow {
                 let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
                 let e_click = e.clone();
                 let e_coll_p = e.path.clone();
-                let drag_paths = drag_paths_for(&e.path, selection);
+                let dragged = make_dragged_paths(&e.path, e.category, thumb.clone(), selection, false);
                 let pal_drag = *pal;
                 let hover = pal.wash;
 
@@ -5086,7 +5215,7 @@ impl LumenWindow {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_drag(
-                        DraggedPaths { paths: drag_paths, from_shelf: false },
+                        dragged,
                         move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
                     )
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -5217,7 +5346,8 @@ impl LumenWindow {
                             let selected = selection.contains(&e.path);
                             let e_click = e.clone();
                             let e_coll_p = e.path.clone();
-                            let drag_paths = drag_paths_for(&e.path, selection);
+                            let thumb_o = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
+                            let dragged = make_dragged_paths(&e.path, e.category, thumb_o, selection, false);
                             let pal_drag = *pal;
                             div()
                                 .id(("wall-o", orig_idx))
@@ -5233,7 +5363,7 @@ impl LumenWindow {
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover))
                                 .on_drag(
-                                    DraggedPaths { paths: drag_paths, from_shelf: false },
+                                    dragged,
                                     move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
                                 )
                                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -5278,7 +5408,7 @@ impl LumenWindow {
                         let dur = e.media.map(|m| m.duration_ms).filter(|&d| d > 0);
                         let e_click = e.clone();
                         let e_coll_p = e.path.clone();
-                        let drag_paths = drag_paths_for(&e.path, selection);
+                        let dragged = make_dragged_paths(&e.path, e.category, thumb.clone(), selection, false);
                         let pal_drag = *pal;
 
                         div()
@@ -5293,7 +5423,7 @@ impl LumenWindow {
                             .border_color(if selected { pal.accent } else { pal.line })
                             .cursor_pointer()
                             .on_drag(
-                                DraggedPaths { paths: drag_paths, from_shelf: false },
+                                dragged,
                                 move |dp, _, _, cx| build_drag_badge(dp, pal_drag, cx),
                             )
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -5447,8 +5577,14 @@ impl LumenWindow {
                                     let e_click = e.clone();
                                     let e_coll_p = e.path.clone();
                                     let e_rclick = e.clone();
-                                    let drag_paths = drag_paths_for(&e.path, selection_arc.as_ref());
                                     let thumb = thumbs_col.get(&e.path).cloned();
+                                    let dragged = make_dragged_paths(
+                                        &e.path,
+                                        e.category,
+                                        thumb.clone(),
+                                        selection_arc.as_ref(),
+                                        false,
+                                    );
                                     let ent_l = ent_handle.clone();
                                     let ent_c = ent_handle.clone();
                                     let ent_r = ent_handle.clone();
@@ -5467,7 +5603,7 @@ impl LumenWindow {
                                         .cursor_pointer()
                                         .hover(|s| s.bg(pal_copy.wash))
                                         .on_drag(
-                                            DraggedPaths { paths: drag_paths, from_shelf: false },
+                                            dragged,
                                             move |dp, _, _, cx| build_drag_badge(dp, pal_copy, cx),
                                         )
                                         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -6415,6 +6551,16 @@ impl gpui::Render for LumenWindow {
                                 let nm = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
                                 let p_rm = p.clone();
                                 let p_drag = p.clone();
+                                let is_dir = p_drag.is_dir();
+                                let ext = lumen_core::entry::split_extension(&nm, is_dir);
+                                let sh_cat = lumen_core::entry::categorize_extension(ext, is_dir);
+                                let sh_thumb = self.services.thumbs.get(&p_drag).and_then(|o| o.clone());
+                                let sh_dragged = DraggedPaths {
+                                    paths: vec![p_drag],
+                                    from_shelf: true,
+                                    primary_category: sh_cat,
+                                    preview_thumb: sh_thumb,
+                                };
                                 let pal_sh = pal;
                                 div()
                                     .id(("sh-i", i))
@@ -6429,7 +6575,7 @@ impl gpui::Render for LumenWindow {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_shelf))
                                     .on_drag(
-                                        DraggedPaths { paths: vec![p_drag], from_shelf: true },
+                                        sh_dragged,
                                         move |dp, _, _, cx| build_drag_badge(dp, pal_sh, cx),
                                     )
                                     .child(
