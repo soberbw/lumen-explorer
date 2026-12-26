@@ -95,6 +95,7 @@ pub struct LumenWindow {
     pub shelf_open: bool,
     pub toast: Option<ToastMsg>,
     pub bounds_save_pending: bool,
+    bounds_armed_at: Instant,
     marquee: Option<MarqueeState>,
     item_mouse_down_consumed: bool,
     spring_hover: Option<(SpringTarget, u64)>,
@@ -538,6 +539,7 @@ impl LumenWindow {
             shelf_open: true,
             toast: None,
             bounds_save_pending: false,
+            bounds_armed_at: Instant::now() + Duration::from_millis(1200),
             marquee: None,
             item_mouse_down_consumed: false,
             spring_hover: None,
@@ -7174,9 +7176,10 @@ impl gpui::Render for LumenWindow {
         let win_h: f32 = f32::from(wb.height).max(500.0);
         let is_max = window.is_maximized();
         let scale_factor = (self.services.settings.scale_pct as f32) / 100.0;
-        if !self.bounds_save_pending
-            && ((win_w - self.services.settings.window.width).abs() > 4.0
-                || (win_h - self.services.settings.window.height).abs() > 4.0
+        if Instant::now() >= self.bounds_armed_at
+            && !self.bounds_save_pending
+            && ((win_w - self.services.settings.window.width).abs() > 6.0
+                || (win_h - self.services.settings.window.height).abs() > 6.0
                 || is_max != self.services.settings.window.maximized)
         {
             if !is_max {
@@ -7184,6 +7187,7 @@ impl gpui::Render for LumenWindow {
                 self.services.settings.window.height = win_h;
             }
             self.services.settings.window.maximized = is_max;
+            self.services.settings.window.user_resized = true;
             self.bounds_save_pending = true;
             cx.spawn(async move |weak, cx| {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
@@ -7761,15 +7765,23 @@ const HMOS_REGULAR: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Re
 const HMOS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Medium.ttf");
 
 pub fn open_main_window(initial_paths: Vec<PathBuf>) {
-    let settings = AppSettings::load();
-    let w = settings.window.width.max(780.0);
-    let h = settings.window.height.max(520.0);
+    let mut settings = AppSettings::load();
     let app = gpui::Application::with_platform(gpui_platform::current_platform(false));
     app.run(move |cx| {
         let _ = cx.text_system().add_fonts(vec![
             std::borrow::Cow::Borrowed(HMOS_REGULAR),
             std::borrow::Cow::Borrowed(HMOS_MEDIUM),
         ]);
+        let (avail_w, avail_h) = cx
+            .primary_display()
+            .map(|d| {
+                let b = d.visible_bounds();
+                (f32::from(b.size.width), f32::from(b.size.height))
+            })
+            .unwrap_or((1920.0, 1040.0));
+        let (w, h) = settings.window.resolve_for_screen(avail_w, avail_h);
+        settings.window.width = w;
+        settings.window.height = h;
         let bounds = gpui::Bounds::centered(None, size(px(w), px(h)), cx);
         let win_bounds = if settings.window.maximized {
             WindowBounds::Maximized(bounds)

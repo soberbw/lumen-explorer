@@ -12,12 +12,14 @@ use lumen_platform::transfer::VerifyMode;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowBoundsPref {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    pub user_resized: bool,
 }
 
 impl Default for WindowBoundsPref {
@@ -25,9 +27,58 @@ impl Default for WindowBoundsPref {
         Self {
             x: 120.0,
             y: 80.0,
-            width: 1640.0,
-            height: 1000.0,
+            width: 0.0,
+            height: 0.0,
             maximized: false,
+            user_resized: false,
+        }
+    }
+}
+
+/// Computes a comfortable initial window size in logical pixels for any monitor's
+/// usable work area (`avail_w x avail_h`), scaling cleanly from 768p laptops up to 4K/ultrawide.
+pub fn adaptive_window_size(avail_w: f32, avail_h: f32) -> (f32, f32) {
+    let aw = avail_w.max(800.0);
+    let ah = avail_h.max(540.0);
+    let ratio_w = if aw <= 1440.0 {
+        0.86
+    } else if aw <= 1800.0 {
+        0.80
+    } else {
+        0.76
+    };
+    let ratio_h = if ah <= 860.0 { 0.86 } else { 0.82 };
+    let aspect_cap_w = (ah * 1.68).clamp(1320.0, 2000.0);
+    let max_fit_w = (aw - 32.0).max(760.0);
+    let max_fit_h = (ah - 24.0).max(500.0);
+    let w = (aw * ratio_w)
+        .clamp(780.0, aspect_cap_w)
+        .min(max_fit_w)
+        .round();
+    let h = (ah * ratio_h)
+        .clamp(540.0, 1240.0)
+        .min(max_fit_h)
+        .round();
+    (w, h)
+}
+
+impl WindowBoundsPref {
+    pub fn resolve_for_screen(&self, avail_w: f32, avail_h: f32) -> (f32, f32) {
+        let (auto_w, auto_h) = adaptive_window_size(avail_w, avail_h);
+        let max_fit_w = (avail_w - 16.0).max(760.0);
+        let max_fit_h = (avail_h - 16.0).max(500.0);
+        if self.user_resized && self.width >= 760.0 && self.height >= 500.0 {
+            (
+                self.width.clamp(760.0, max_fit_w).round(),
+                self.height.clamp(500.0, max_fit_h).round(),
+            )
+        } else if self.width >= (auto_w * 0.85) && self.height >= (auto_h * 0.85) {
+            (
+                self.width.clamp(760.0, max_fit_w).round(),
+                self.height.clamp(500.0, max_fit_h).round(),
+            )
+        } else {
+            (auto_w, auto_h)
         }
     }
 }
@@ -168,5 +219,47 @@ mod tests {
         let clean = with_bom.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&with_bom);
         let bom_loaded: AppSettings = serde_json::from_slice(clean).unwrap();
         assert_eq!(bom_loaded.scale_pct, 125);
+    }
+
+    #[test]
+    fn adaptive_window_size_scales_across_common_resolutions() {
+        // 768p laptop: roomy without overflowing usable bounds
+        let (w768, h768) = adaptive_window_size(1366.0, 728.0);
+        assert!(w768 >= 1100.0 && w768 <= 1334.0);
+        assert!(h768 >= 600.0 && h768 <= 704.0);
+
+        // 1080p @ 125% DPI (1536 x 824 logical usable)
+        let (w125, h125) = adaptive_window_size(1536.0, 824.0);
+        assert!(w125 >= 1200.0 && w125 <= 1500.0);
+        assert!(h125 >= 680.0 && h125 <= 800.0);
+
+        // 1080p @ 100% DPI (1920 x 1040)
+        let (w1080, h1080) = adaptive_window_size(1920.0, 1040.0);
+        assert!(w1080 >= 1420.0 && w1080 <= 1650.0);
+        assert!(h1080 >= 820.0 && h1080 <= 960.0);
+
+        // 4K @ 150% DPI (2560 x 1392 logical usable)
+        let (w4k, h4k) = adaptive_window_size(2560.0, 1392.0);
+        assert!(w4k >= 1880.0 && w4k <= 2000.0);
+        assert!(h4k >= 1100.0 && h4k <= 1220.0);
+
+        // Undersized legacy save without user_resized upgrades automatically on 4K
+        let legacy_tiny = WindowBoundsPref {
+            width: 918.66,
+            height: 592.66,
+            user_resized: false,
+            ..Default::default()
+        };
+        assert_eq!(legacy_tiny.resolve_for_screen(2560.0, 1392.0), (w4k, h4k));
+
+        // Explicit user resize is respected and still clamped on smaller monitors
+        let custom = WindowBoundsPref {
+            width: 1100.0,
+            height: 700.0,
+            user_resized: true,
+            ..Default::default()
+        };
+        assert_eq!(custom.resolve_for_screen(2560.0, 1392.0), (1100.0, 700.0));
+        assert_eq!(custom.resolve_for_screen(1024.0, 680.0), (1008.0, 664.0));
     }
 }
