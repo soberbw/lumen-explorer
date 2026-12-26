@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, ParentElement, SharedString,
-    Stateful, Styled, Window, div, prelude::*,
+    AnyElement, AnimationExt, App, ClickEvent, Div, ElementId, ParentElement, SharedString,
+    SpringAnimation, SpringConfig, Stateful, Styled, Window, div, prelude::*,
 };
 
 use crate::icons::{UiIcon, ui_icon};
@@ -186,18 +188,19 @@ pub fn switch_control(
     on: bool,
     pal: &ThemePalette,
 ) -> Stateful<Div> {
+    let eid: ElementId = id.into();
+    let knob_id = ElementId::NamedChild(Arc::new(eid.clone()), SharedString::from("knob"));
     let track_bg = if on { pal.accent } else { pal.wash_strong };
     let knob_bg = pal.on_accent;
     div()
-        .id(id)
+        .id(eid)
         .w(scaled_px(38.0))
         .h(scaled_px(20.0))
         .p(scaled_px(2.0))
         .rounded_full()
         .flex()
         .items_center()
-        .when(on, |d| d.justify_end())
-        .when(!on, |d| d.justify_start())
+        .justify_start()
         .bg(track_bg)
         .cursor_pointer()
         .active(|s| s.opacity(0.84))
@@ -206,7 +209,13 @@ pub fn switch_control(
                 .w(scaled_px(16.0))
                 .h(scaled_px(16.0))
                 .rounded_full()
-                .bg(knob_bg),
+                .bg(knob_bg)
+                .with_spring(
+                    knob_id,
+                    SpringAnimation::new(SpringConfig::new(540.0, 40.0, 1.0))
+                        .to(if on { 1.0f32 } else { 0.0f32 }),
+                    |d, t| d.ml(scaled_px(18.0 * t.clamp(0.0, 1.0))),
+                ),
         )
 }
 

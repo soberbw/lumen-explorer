@@ -1,8 +1,9 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div,
-    prelude::*,
+    AnyElement, Animation, AnimationExt as _, Context, InteractiveElement, IntoElement,
+    ParentElement, Styled, Window, div, ease_out_quint, prelude::*, px,
 };
 use lumen_core::format::{format_exact_bytes, format_size, format_timestamp_full_ms};
 use lumen_core::history::Location;
@@ -1712,7 +1713,17 @@ pub fn render_active_dialog(
                         .min_h_0()
                         .overflow_y_scroll()
                         .child(body),
+                )
+                .with_animation(
+                    "dlg-panel-enter",
+                    Animation::new(Duration::from_millis(135)).with_easing(ease_out_quint()),
+                    |el, t| el.opacity(0.25 + 0.75 * t).mt(px((1.0 - t) * 8.0)),
                 ),
+        )
+        .with_animation(
+            "dlg-veil-enter",
+            Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+            |el, t| el.opacity(t),
         )
         .into_any_element();
 

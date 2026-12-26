@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, ExternalPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ObjectFit, ParentElement, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowOptions, div, img, prelude::*, px, size, uniform_list,
+    Animation, AnimationExt as _, AnyElement, Context, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, div, ease_out_quint, img,
+    prelude::*, px, size, uniform_list,
 };
 use lumen_core::compare::DiffKind;
 use lumen_core::format::{format_duration_ms, format_size, format_timestamp_ms};
@@ -100,9 +101,28 @@ pub struct LumenWindow {
     pub bounds_save_pending: bool,
     bounds_armed_at: Instant,
     marquee: Option<MarqueeState>,
+    splitter: Option<ActiveSplitter>,
+    columns_preview_offset: f32,
     item_mouse_down_consumed: bool,
     spring_hover: Option<(SpringTarget, u64)>,
     spring_gen: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitterTarget {
+    Sidebar,
+    Preview,
+    ColModified,
+    ColKind,
+    ColMedia,
+    ColSize,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveSplitter {
+    target: SplitterTarget,
+    start_x: f32,
+    start_w: f32,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -544,6 +564,8 @@ impl LumenWindow {
             bounds_save_pending: false,
             bounds_armed_at: Instant::now() + Duration::from_millis(1200),
             marquee: None,
+            splitter: None,
+            columns_preview_offset: 0.0,
             item_mouse_down_consumed: false,
             spring_hover: None,
             spring_gen: 0,
@@ -5219,69 +5241,193 @@ impl LumenWindow {
                     .child(format!("名称{}", sort_arrow(SortKey::Name))),
             )
             .when(cols.show_modified, |d| {
+                let start_w = cols.modified_width;
                 d.child(
                     div()
-                        .id(("col-mod", if side == PaneSide::Left { 0usize } else { 1 }))
+                        .relative()
                         .w(scaled_px(cols.modified_width))
                         .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(pal.text))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_tab_mut().active_side = side;
-                            this.toggle_sort_column(SortKey::Modified, cx);
-                        }))
-                        .child(format!("修改时间{}", sort_arrow(SortKey::Modified))),
+                        .child(
+                            div()
+                                .id(("col-mod-resz", if side == PaneSide::Left { 0usize } else { 1 }))
+                                .absolute()
+                                .left(scaled_px(-6.0))
+                                .top_0()
+                                .bottom_0()
+                                .w(scaled_px(8.0))
+                                .cursor_col_resize()
+                                .hover(|s| s.bg(pal.accent.opacity(0.35)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        this.services.settings.columns.modified_width = 146.0;
+                                        let _ = this.services.settings.save();
+                                    } else {
+                                        this.splitter = Some(ActiveSplitter {
+                                            target: SplitterTarget::ColModified,
+                                            start_x: ev.position.x.into(),
+                                            start_w,
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("col-mod", if side == PaneSide::Left { 0usize } else { 1 }))
+                                .w_full()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(pal.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_tab_mut().active_side = side;
+                                    this.toggle_sort_column(SortKey::Modified, cx);
+                                }))
+                                .child(format!("修改时间{}", sort_arrow(SortKey::Modified))),
+                        ),
                 )
             })
             .when(cols.show_kind, |d| {
+                let start_w = cols.kind_width;
                 d.child(
                     div()
-                        .id(("col-kind", if side == PaneSide::Left { 0usize } else { 1 }))
+                        .relative()
                         .w(scaled_px(cols.kind_width))
                         .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(pal.text))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_tab_mut().active_side = side;
-                            this.toggle_sort_column(SortKey::Kind, cx);
-                        }))
-                        .child(format!("类型{}", sort_arrow(SortKey::Kind))),
+                        .child(
+                            div()
+                                .id(("col-kind-resz", if side == PaneSide::Left { 0usize } else { 1 }))
+                                .absolute()
+                                .left(scaled_px(-6.0))
+                                .top_0()
+                                .bottom_0()
+                                .w(scaled_px(8.0))
+                                .cursor_col_resize()
+                                .hover(|s| s.bg(pal.accent.opacity(0.35)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        this.services.settings.columns.kind_width = 96.0;
+                                        let _ = this.services.settings.save();
+                                    } else {
+                                        this.splitter = Some(ActiveSplitter {
+                                            target: SplitterTarget::ColKind,
+                                            start_x: ev.position.x.into(),
+                                            start_w,
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("col-kind", if side == PaneSide::Left { 0usize } else { 1 }))
+                                .w_full()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(pal.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_tab_mut().active_side = side;
+                                    this.toggle_sort_column(SortKey::Kind, cx);
+                                }))
+                                .child(format!("类型{}", sort_arrow(SortKey::Kind))),
+                        ),
                 )
             })
             .when(cols.show_media, |d| {
+                let start_w = cols.media_width;
                 d.child(
                     div()
-                        .id(("col-med", if side == PaneSide::Left { 0usize } else { 1 }))
+                        .relative()
                         .w(scaled_px(cols.media_width))
                         .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(pal.text))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_tab_mut().active_side = side;
-                            this.toggle_sort_column(SortKey::Resolution, cx);
-                        }))
-                        .child(format!("媒体参数{}", sort_arrow(SortKey::Resolution))),
+                        .child(
+                            div()
+                                .id(("col-med-resz", if side == PaneSide::Left { 0usize } else { 1 }))
+                                .absolute()
+                                .left(scaled_px(-6.0))
+                                .top_0()
+                                .bottom_0()
+                                .w(scaled_px(8.0))
+                                .cursor_col_resize()
+                                .hover(|s| s.bg(pal.accent.opacity(0.35)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        this.services.settings.columns.media_width = 120.0;
+                                        let _ = this.services.settings.save();
+                                    } else {
+                                        this.splitter = Some(ActiveSplitter {
+                                            target: SplitterTarget::ColMedia,
+                                            start_x: ev.position.x.into(),
+                                            start_w,
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("col-med", if side == PaneSide::Left { 0usize } else { 1 }))
+                                .w_full()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(pal.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_tab_mut().active_side = side;
+                                    this.toggle_sort_column(SortKey::Resolution, cx);
+                                }))
+                                .child(format!("媒体参数{}", sort_arrow(SortKey::Resolution))),
+                        ),
                 )
             })
             .when(cols.show_size, |d| {
+                let start_w = cols.size_width;
                 d.child(
                     div()
-                        .id(("col-sz", if side == PaneSide::Left { 0usize } else { 1 }))
+                        .relative()
                         .w(scaled_px(cols.size_width))
                         .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(pal.text))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_tab_mut().active_side = side;
-                            this.toggle_sort_column(SortKey::Size, cx);
-                        }))
-                        .child(format!("大小{}", sort_arrow(SortKey::Size))),
+                        .child(
+                            div()
+                                .id(("col-sz-resz", if side == PaneSide::Left { 0usize } else { 1 }))
+                                .absolute()
+                                .left(scaled_px(-6.0))
+                                .top_0()
+                                .bottom_0()
+                                .w(scaled_px(8.0))
+                                .cursor_col_resize()
+                                .hover(|s| s.bg(pal.accent.opacity(0.35)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        this.services.settings.columns.size_width = 96.0;
+                                        let _ = this.services.settings.save();
+                                    } else {
+                                        this.splitter = Some(ActiveSplitter {
+                                            target: SplitterTarget::ColSize,
+                                            start_x: ev.position.x.into(),
+                                            start_w,
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(("col-sz", if side == PaneSide::Left { 0usize } else { 1 }))
+                                .w_full()
+                                .flex()
+                                .justify_end()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(pal.text))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.active_tab_mut().active_side = side;
+                                    this.toggle_sort_column(SortKey::Size, cx);
+                                }))
+                                .child(format!("大小{}", sort_arrow(SortKey::Size))),
+                        ),
                 )
             });
 
@@ -5562,6 +5708,7 @@ impl LumenWindow {
                                         .w(scaled_px(cols_copy.modified_width))
                                         .flex_shrink_0()
                                         .truncate()
+                                        .font_features(ui_font_features())
                                         .text_size(scaled_px(12.0))
                                         .text_color(pal_copy.text_muted)
                                         .child(format_timestamp_ms(e.modified_ms)),
@@ -5584,6 +5731,7 @@ impl LumenWindow {
                                         .w(scaled_px(cols_copy.media_width))
                                         .flex_shrink_0()
                                         .truncate()
+                                        .font_features(ui_font_features())
                                         .text_size(scaled_px(12.0))
                                         .text_color(pal_copy.text_muted)
                                         .child(media_str),
@@ -5596,6 +5744,7 @@ impl LumenWindow {
                                         .flex_shrink_0()
                                         .flex()
                                         .justify_end()
+                                        .font_features(ui_font_features())
                                         .text_size(scaled_px(12.0))
                                         .text_color(pal_copy.text_muted)
                                         .child(size_str),
@@ -6889,7 +7038,12 @@ impl LumenWindow {
                         .flex_col()
                         .gap(scaled_px(1.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(items),
+                        .children(items)
+                        .with_animation(
+                            "ctx-menu-enter",
+                            Animation::new(Duration::from_millis(110)).with_easing(ease_out_quint()),
+                            |el, t| el.opacity(0.25 + 0.75 * t).mt(px((1.0 - t) * 4.0)),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -6988,7 +7142,12 @@ impl LumenWindow {
                                     this.execute_command(cid, window, cx);
                                 }))
                                 .child(lbl)
-                        })),
+                        }))
+                        .with_animation(
+                            "tools-menu-enter",
+                            Animation::new(Duration::from_millis(110)).with_easing(ease_out_quint()),
+                            |el, t| el.opacity(0.25 + 0.75 * t).mt(px((1.0 - t) * 4.0)),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -7179,11 +7338,12 @@ impl gpui::Render for LumenWindow {
         } else if show_side_preview {
             if !has_right_pane && active_vm == ViewMode::Columns && active_is_fs {
                 let workspace_w = ((vp_w - sidebar_px) / scale_factor).max(520.0);
-                let min_p = 268.0f32;
+                let min_p = 240.0f32;
                 let max_p = (workspace_w - 232.0).max(min_p);
-                (workspace_w - (active_cols_len as f32) * 232.0).clamp(min_p, max_p)
+                let auto_p = (workspace_w - (active_cols_len as f32) * 232.0).clamp(268.0, max_p);
+                (auto_p + self.columns_preview_offset).clamp(min_p, max_p)
             } else {
-                self.services.settings.preview_width.max(320.0)
+                self.services.settings.preview_width.clamp(260.0, 760.0)
             }
         } else {
             0.0
@@ -7513,6 +7673,11 @@ impl gpui::Render for LumenWindow {
                 .text_size(scaled_px(12.0))
                 .text_color(if t.is_error { pal.on_accent } else { pal.text })
                 .child(t.text.clone())
+                .with_animation(
+                    ("toast-enter", t.id),
+                    Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                    |el, p| el.opacity(0.2 + 0.8 * p).mb(px((1.0 - p) * 6.0)),
+                )
         });
 
         let marquee_el = self.marquee.as_ref().and_then(|mq| {
@@ -7570,12 +7735,49 @@ impl gpui::Render for LumenWindow {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if let Some(sp) = this.splitter {
+                    let sf = (this.services.settings.scale_pct as f32 / 100.0).max(0.5);
+                    let dx = (f32::from(ev.position.x) - sp.start_x) / sf;
+                    match sp.target {
+                        SplitterTarget::Sidebar => {
+                            this.services.settings.sidebar_width = (sp.start_w + dx).clamp(168.0, 340.0);
+                        }
+                        SplitterTarget::Preview => {
+                            let is_col_fs = this.active_tab_ref().right.is_none()
+                                && this.active_pane().view_mode == ViewMode::Columns
+                                && matches!(this.active_pane().location, Location::Path(_));
+                            if is_col_fs {
+                                this.columns_preview_offset = (sp.start_w - dx).clamp(-480.0, 520.0);
+                            } else {
+                                this.services.settings.preview_width = (sp.start_w - dx).clamp(260.0, 760.0);
+                            }
+                        }
+                        SplitterTarget::ColModified => {
+                            this.services.settings.columns.modified_width = (sp.start_w - dx).clamp(88.0, 260.0);
+                        }
+                        SplitterTarget::ColKind => {
+                            this.services.settings.columns.kind_width = (sp.start_w - dx).clamp(64.0, 220.0);
+                        }
+                        SplitterTarget::ColMedia => {
+                            this.services.settings.columns.media_width = (sp.start_w - dx).clamp(64.0, 260.0);
+                        }
+                        SplitterTarget::ColSize => {
+                            this.services.settings.columns.size_width = (sp.start_w - dx).clamp(64.0, 220.0);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 if this.marquee.is_some() {
                     this.update_marquee_selection(ev.position, cx);
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.clear_spring_open();
+                if this.splitter.take().is_some() {
+                    let _ = this.services.settings.save();
+                    cx.notify();
+                }
                 if this.marquee.take().is_some() {
                     this.update_preview_for_selection(cx);
                     cx.notify();
@@ -7589,10 +7791,92 @@ impl gpui::Render for LumenWindow {
                     .min_h_0()
                     .w_full()
                     .flex()
-                    .when_some(sidebar, |d, s| d.child(s))
+                    .when_some(sidebar, |d, s| {
+                        let start_w = self.services.settings.sidebar_width;
+                        d.child(s).child(
+                            div()
+                                .id("sidebar-splitter")
+                                .relative()
+                                .w(px(0.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("sidebar-split-hit")
+                                        .absolute()
+                                        .left(px(-3.0))
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(6.0))
+                                        .cursor_col_resize()
+                                        .hover(|h| h.bg(pal.accent.opacity(0.32)))
+                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            if ev.click_count >= 2 {
+                                                this.services.settings.sidebar_width = 214.0;
+                                                let _ = this.services.settings.save();
+                                            } else {
+                                                this.splitter = Some(ActiveSplitter {
+                                                    target: SplitterTarget::Sidebar,
+                                                    start_x: ev.position.x.into(),
+                                                    start_w,
+                                                });
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .child(left_pane)
                     .when_some(right_pane, |d, rp| d.child(hairline_v(&pal)).child(rp))
-                    .when_some(preview_panel, |d, pp| d.child(pp)),
+                    .when_some(preview_panel, |d, pp| {
+                        let is_col_fs = !has_right_pane && active_vm == ViewMode::Columns && active_is_fs;
+                        let start_w = if is_col_fs {
+                            self.columns_preview_offset
+                        } else {
+                            self.services.settings.preview_width
+                        };
+                        d.when(!show_gallery_shelf_only, |dd| {
+                            dd.child(
+                                div()
+                                    .id("preview-splitter")
+                                    .relative()
+                                    .w(px(0.0))
+                                    .h_full()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id("preview-split-hit")
+                                            .absolute()
+                                            .left(px(-3.0))
+                                            .top_0()
+                                            .bottom_0()
+                                            .w(px(6.0))
+                                            .cursor_col_resize()
+                                            .hover(|h| h.bg(pal.accent.opacity(0.32)))
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                if ev.click_count >= 2 {
+                                                    if is_col_fs {
+                                                        this.columns_preview_offset = 0.0;
+                                                    } else {
+                                                        this.services.settings.preview_width = 360.0;
+                                                        let _ = this.services.settings.save();
+                                                    }
+                                                } else {
+                                                    this.splitter = Some(ActiveSplitter {
+                                                        target: SplitterTarget::Preview,
+                                                        start_x: ev.position.x.into(),
+                                                        start_w,
+                                                    });
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(pp)
+                    }),
             )
             .child(status_bar)
             .when_some(marquee_el, |d, me| d.child(me))

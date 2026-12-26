@@ -243,7 +243,7 @@ fn preview_image_box(
     ri: Arc<RenderImage>,
     box_h: gpui::Pixels,
     pad: gpui::Pixels,
-    _pal: &ThemePalette,
+    framed_page: Option<&ThemePalette>,
 ) -> gpui::AnyElement {
     div()
         .w_full()
@@ -257,7 +257,12 @@ fn preview_image_box(
         .child(
             img(gpui::ImageSource::Render(ri))
                 .size_full()
-                .object_fit(ObjectFit::Contain),
+                .object_fit(ObjectFit::Contain)
+                .when_some(framed_page, |el, pal| {
+                    el.rounded(scaled_px(4.0))
+                        .border_1()
+                        .border_color(pal.line)
+                }),
         )
         .into_any_element()
 }
@@ -305,7 +310,7 @@ pub fn render_preview_body(
             .flex()
             .flex_col()
             .gap(scaled_px(8.0))
-            .child(preview_image_box(image.clone(), media_max_h, scaled_px(4.0), pal))
+            .child(preview_image_box(image.clone(), media_max_h, scaled_px(4.0), None))
             .when(!large, |d| {
                 d.child(
                     div()
@@ -338,7 +343,7 @@ pub fn render_preview_body(
                 .flex_col()
                 .gap(scaled_px(8.0))
                 .when_some(image.clone(), |d, ri| {
-                    d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), pal))
+                    d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), None))
                 })
                 .when(!large && !meta_parts.is_empty(), |d| {
                     d.child(
@@ -371,7 +376,7 @@ pub fn render_preview_body(
             .flex_col()
             .gap(scaled_px(8.0))
             .when_some(image.clone(), |d, ri| {
-                d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), pal))
+                d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), Some(pal)))
             })
             .child(
                 div()
@@ -572,7 +577,7 @@ pub fn render_preview_body(
             .when_some(image.clone(), |d, ri| {
                 let box_h = if large { scaled_px(320.0) } else { scaled_px(160.0) };
                 let pad = if large { scaled_px(20.0) } else { scaled_px(14.0) };
-                d.child(preview_image_box(ri, box_h, pad, pal))
+                d.child(preview_image_box(ri, box_h, pad, None))
             })
             .child(
                 div()
