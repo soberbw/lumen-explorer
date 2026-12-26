@@ -778,6 +778,8 @@ impl LumenWindow {
                                 let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
                                     return false;
                                 };
+                                let is_active_target =
+                                    t_idx == this.active_tab && side == this.tabs[t_idx].active_side;
                                 let p = match side {
                                     PaneSide::Right => match this.tabs[t_idx].right.as_mut() {
                                         Some(r) => r,
@@ -790,8 +792,18 @@ impl LumenWindow {
                                 }
                                 match msg {
                                     Ok(chunk) => {
+                                        let was_empty = p.raw_entries.is_empty();
                                         p.raw_entries.extend(chunk);
                                         p.recompute_visible();
+                                        if was_empty
+                                            && is_active_target
+                                            && p.view_mode == ViewMode::Gallery
+                                            && p.focused_entry().is_none()
+                                            && !p.visible_entries.is_empty()
+                                        {
+                                            p.select_single(0);
+                                            this.update_preview_for_selection(cx);
+                                        }
                                     }
                                     Err(err) => {
                                         p.error = Some(err);
@@ -819,16 +831,9 @@ impl LumenWindow {
                         };
                         if p.generation == req_gen {
                             p.loading = false;
-                            let has_sel = !p.selection.is_empty();
                             this.tabs[t_idx].update_compare();
                             this.sync_columns_root(t_idx, side);
-                            if t_idx == this.active_tab
-                                && side == this.active_tab_ref().active_side
-                                && has_sel
-                                && this.preview.target.is_none()
-                            {
-                                this.update_preview_for_selection(cx);
-                            }
+                            this.after_pane_reloaded(t_idx, side, cx);
                             cx.notify();
                         }
                     });
@@ -887,6 +892,7 @@ impl LumenWindow {
                         p.loading = false;
                         p.recompute_visible();
                         this.sync_columns_root(t_idx, side);
+                        this.after_pane_reloaded(t_idx, side, cx);
                         cx.notify();
                     });
                 })
@@ -927,6 +933,7 @@ impl LumenWindow {
                                 p.archive_all = all;
                                 p.recompute_visible();
                                 this.sync_columns_root(t_idx, side);
+                                this.after_pane_reloaded(t_idx, side, cx);
                             }
                             Err(e) => {
                                 p.error = Some(e.to_string());
@@ -973,6 +980,7 @@ impl LumenWindow {
                         p.raw_entries = hits.into_iter().map(|h| h.entry).collect();
                         p.visible_entries = p.raw_entries.clone();
                         p.rebuild_detail_rows();
+                        this.after_pane_reloaded(t_idx, side, cx);
                         cx.notify();
                     });
                 })
@@ -1010,6 +1018,7 @@ impl LumenWindow {
                         p.loading = false;
                         p.raw_entries = entries;
                         p.recompute_visible();
+                        this.after_pane_reloaded(t_idx, side, cx);
                         cx.notify();
                     });
                 })
@@ -1318,9 +1327,27 @@ impl LumenWindow {
         }
     }
 
+    pub fn after_pane_reloaded(&mut self, tab_idx: usize, side: PaneSide, cx: &mut Context<Self>) {
+        if tab_idx != self.active_tab || side != self.active_tab_ref().active_side {
+            return;
+        }
+        let needs_gallery_focus = {
+            let p = self.active_pane();
+            p.view_mode == ViewMode::Gallery
+                && p.focused_entry().is_none()
+                && !p.visible_entries.is_empty()
+        };
+        if needs_gallery_focus {
+            self.active_pane_mut().select_single(0);
+        }
+        self.update_preview_for_selection(cx);
+    }
+
     pub fn update_preview_for_selection(&mut self, cx: &mut Context<Self>) {
-        let should_load =
-            self.services.settings.preview_open || matches!(self.dialog, Some(DialogKind::QuickLook));
+        let in_gallery = self.active_pane().view_mode == ViewMode::Gallery;
+        let should_load = in_gallery
+            || self.services.settings.preview_open
+            || matches!(self.dialog, Some(DialogKind::QuickLook));
         if !should_load {
             return;
         }
@@ -1610,14 +1637,56 @@ impl LumenWindow {
     pub fn set_pane_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         let idx = self.active_tab;
         let side = self.active_tab_ref().active_side;
+        let prev_mode = self.active_pane().view_mode;
+
+        if prev_mode == ViewMode::Columns && mode != ViewMode::Columns {
+            let target = {
+                let p = self.active_pane();
+                let next_child = p.columns.get(p.active_col + 1).and_then(|next_col| {
+                    let sel_matches = p
+                        .columns
+                        .get(p.active_col)
+                        .and_then(|cur| cur.selected_path.as_ref())
+                        .is_some_and(|sp| sp == &next_col.dir);
+                    sel_matches.then_some((next_col.dir.clone(), next_col.selected_path.clone()))
+                });
+                let cur_col = p
+                    .columns
+                    .get(p.active_col)
+                    .map(|c| (c.dir.clone(), c.selected_path.clone()));
+                next_child.or(cur_col)
+            };
+            if let Some((col_dir, col_sel)) = target {
+                if Some(&col_dir) != self.active_pane().location.as_path() {
+                    self.navigate_active(Location::Path(col_dir), true, cx);
+                    let pane_mut = self.active_pane_mut();
+                    pane_mut.view_mode = mode;
+                    pane_mut.cursor_idx = None;
+                    pane_mut.selection.clear();
+                    if let Some(sp) = col_sel {
+                        pane_mut.selection.insert(sp);
+                    }
+                    self.services.settings.default_view_mode = mode;
+                    self.save_folder_view_pref();
+                    let _ = self.services.settings.save();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
         self.active_pane_mut().view_mode = mode;
         self.services.settings.default_view_mode = mode;
         if mode == ViewMode::Columns {
             self.sync_columns_root(idx, side);
         } else if mode == ViewMode::Details {
             self.active_pane_mut().rebuild_detail_rows();
-        } else if mode == ViewMode::Gallery && self.active_pane().selection.is_empty() && !self.active_pane().visible_entries.is_empty() {
-            self.active_pane_mut().select_single(0);
+        } else if mode == ViewMode::Gallery {
+            if self.active_pane().focused_entry().is_none()
+                && !self.active_pane().visible_entries.is_empty()
+            {
+                self.active_pane_mut().select_single(0);
+            }
             self.update_preview_for_selection(cx);
         }
         self.save_folder_view_pref();
@@ -3844,7 +3913,10 @@ impl LumenWindow {
         }
         match pane.view_mode {
             ViewMode::Details => pane.list_scroll.scroll_to_item(idx, ScrollStrategy::Top),
-            ViewMode::Gallery => pane.gallery_strip_scroll.scroll_to_item(idx),
+            ViewMode::Gallery => {
+                let start = gallery_strip_start(pane.list_len(), idx);
+                pane.gallery_strip_scroll.scroll_to_item(idx.saturating_sub(start));
+            }
             ViewMode::Grid => pane.grid_scroll.scroll_to_item(idx),
             ViewMode::Columns => {}
         }
@@ -4733,8 +4805,19 @@ impl LumenWindow {
                     }
                 }
             }
-            ViewMode::Grid | ViewMode::Gallery => {
-                for e in entries.iter().take(60) {
+            ViewMode::Grid => {
+                let start = cursor_idx.unwrap_or(0).saturating_sub(24);
+                for e in entries.iter().take(48).chain(entries.iter().skip(start).take(80)) {
+                    self.request_thumbnail_if_needed(e, 240, cx);
+                }
+            }
+            ViewMode::Gallery => {
+                let active_idx = cursor_idx
+                    .filter(|&i| i < entries.len())
+                    .or_else(|| entries.iter().position(|e| selection.contains(&e.path)))
+                    .unwrap_or(0);
+                let start = active_idx.saturating_sub(24);
+                for e in entries.iter().take(24).chain(entries.iter().skip(start).take(72)) {
                     self.request_thumbnail_if_needed(e, 240, cx);
                 }
             }
@@ -6086,10 +6169,17 @@ impl LumenWindow {
                 .into_any_element()
         });
 
-        let preview_stage = if self.preview.target.as_ref().map(|t| &t.path)
+        let hero_matches = self.preview.target.as_ref().map(|t| &t.path)
             == focus_entry.as_ref().map(|e| &e.path)
-            && focus_entry.is_some()
-        {
+            && focus_entry.is_some();
+        let hero_loading_with_thumb = hero_matches
+            && matches!(self.preview.content, PreviewContent::Loading(_))
+            && focus_entry
+                .as_ref()
+                .and_then(|e| self.services.thumbs.get(&e.path))
+                .and_then(|o| o.as_ref())
+                .is_some();
+        let preview_stage = if hero_matches && !hero_loading_with_thumb {
             render_preview_body(
                 &self.preview,
                 pal,
@@ -6107,10 +6197,11 @@ impl LumenWindow {
                 .items_center()
                 .justify_center()
                 .gap(scaled_px(12.0))
-                .p(scaled_px(24.0))
+                .p(scaled_px(12.0))
                 .child(if let Some(ri) = thumb {
                     img(gpui::ImageSource::Render(ri))
-                        .max_h(scaled_px(420.0))
+                        .w_full()
+                        .h(scaled_px(560.0))
                         .object_fit(ObjectFit::Contain)
                         .rounded(scaled_px(8.0))
                         .into_any_element()
@@ -6128,12 +6219,14 @@ impl LumenWindow {
                         .child(pal.category_glyph(e.category))
                         .into_any_element()
                 })
-                .child(
-                    div()
-                        .text_size(scaled_px(12.0))
-                        .text_color(pal.text_muted)
-                        .child("按方向键切换，按空格全屏快览"),
-                )
+                .when(!hero_loading_with_thumb, |d| {
+                    d.child(
+                        div()
+                            .text_size(scaled_px(12.0))
+                            .text_color(pal.text_muted)
+                            .child("按方向键切换，按空格全屏快览"),
+                    )
+                })
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -6187,7 +6280,13 @@ impl LumenWindow {
                     .flex()
                     .items_center()
                     .gap(scaled_px(8.0))
-                    .children(entries.iter().take(400).enumerate().map(|(idx, e)| {
+                    .children(
+                        entries
+                            .iter()
+                            .enumerate()
+                            .skip(gallery_strip_start(entries.len(), active_idx))
+                            .take(400)
+                            .map(|(idx, e)| {
                         let is_active = idx == active_idx;
                         let selected = selection.contains(&e.path) || is_active;
                         let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
@@ -7884,6 +7983,14 @@ impl gpui::Render for LumenWindow {
             .when_some(ctx_menu, |d, cm| d.child(cm))
             .when_some(modal, |d, m| d.child(m))
             .when_some(toast_el, |d, t| d.child(t))
+    }
+}
+
+fn gallery_strip_start(len: usize, active_idx: usize) -> usize {
+    if len <= 400 {
+        0
+    } else {
+        active_idx.saturating_sub(180).min(len - 400)
     }
 }
 

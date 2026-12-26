@@ -88,6 +88,10 @@ impl WindowBoundsPref {
     }
 }
 
+fn default_false() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -112,6 +116,8 @@ pub struct AppSettings {
     pub workspaces: Vec<SavedWorkspace>,
     pub last_tabs: Vec<SavedTab>,
     pub folder_prefs: HashMap<String, FolderViewPref>,
+    #[serde(default = "default_false")]
+    pub favorites_quick_seeded: bool,
 }
 
 impl Default for AppSettings {
@@ -146,6 +152,7 @@ impl Default for AppSettings {
             workspaces: Vec::new(),
             last_tabs: Vec::new(),
             folder_prefs: HashMap::new(),
+            favorites_quick_seeded: true,
         }
     }
 }
@@ -162,6 +169,22 @@ impl AppSettings {
             if let Ok(mut parsed) = serde_json::from_slice::<Self>(clean) {
                 if (parsed.preview_width - 300.0).abs() < 1.0 {
                     parsed.preview_width = 360.0;
+                }
+                if !parsed.favorites_quick_seeded {
+                    for qp in system_quick_places() {
+                        let exists = parsed
+                            .favorites
+                            .iter()
+                            .any(|f| f.path.to_string_lossy().eq_ignore_ascii_case(&qp.path.to_string_lossy()));
+                        if !exists {
+                            parsed.favorites.push(FavoriteItem {
+                                name: qp.name.to_owned(),
+                                path: qp.path,
+                            });
+                        }
+                    }
+                    parsed.favorites_quick_seeded = true;
+                    let _ = parsed.save();
                 }
                 return parsed;
             }
@@ -266,5 +289,38 @@ mod tests {
         };
         assert_eq!(custom.resolve_for_screen(2560.0, 1392.0), (1100.0, 700.0));
         assert_eq!(custom.resolve_for_screen(1024.0, 680.0), (1008.0, 664.0));
+    }
+
+    #[test]
+    fn quick_places_merge_deduplicates_existing_favorites() {
+        let legacy_json = r#"{"favorites": []}"#;
+        let parsed_legacy: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed_legacy.favorites_quick_seeded);
+
+        let mut s = AppSettings::default();
+        s.favorites.truncate(2);
+        s.favorites_quick_seeded = false;
+        let initial_len = s.favorites.len();
+        assert_eq!(initial_len, 2);
+        for qp in system_quick_places() {
+            let exists = s
+                .favorites
+                .iter()
+                .any(|f| f.path.to_string_lossy().eq_ignore_ascii_case(&qp.path.to_string_lossy()));
+            if !exists {
+                s.favorites.push(FavoriteItem {
+                    name: qp.name.to_owned(),
+                    path: qp.path,
+                });
+            }
+        }
+        assert!(s.favorites.len() >= system_quick_places().len());
+        assert_eq!(
+            s.favorites
+                .iter()
+                .filter(|f| f.name == s.favorites[0].name)
+                .count(),
+            1
+        );
     }
 }

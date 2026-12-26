@@ -202,17 +202,24 @@ pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
             .or_else(|| extract_shell_thumbnail(path, target_px as i32, false));
     }
 
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif") {
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "ico"
+    ) {
         if let Ok(meta) = std::fs::metadata(path) {
-            if meta.len() <= 24 * 1024 * 1024 {
-                if let Ok(img) = image::open(path) {
-                    let thumb = img.thumbnail(target_px, target_px).into_rgba8();
-                    let (w, h) = thumb.dimensions();
-                    return Some(ThumbnailRgba {
-                        width: w,
-                        height: h,
-                        rgba: Arc::new(thumb.into_raw()),
-                    });
+            if meta.len() <= 48 * 1024 * 1024 {
+                if let Ok(reader) = image::ImageReader::open(path) {
+                    if let Ok(guessed) = reader.with_guessed_format() {
+                        if let Ok(img) = guessed.decode() {
+                            let thumb = img.thumbnail(target_px, target_px).into_rgba8();
+                            let (w, h) = thumb.dimensions();
+                            return Some(ThumbnailRgba {
+                                width: w,
+                                height: h,
+                                rgba: Arc::new(thumb.into_raw()),
+                            });
+                        }
+                    }
                 }
             }
         }
