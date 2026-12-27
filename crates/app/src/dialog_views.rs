@@ -18,6 +18,57 @@ use crate::dialogs::{DialogKind, recompute_batch_rename};
 use crate::preview::render_preview_body;
 use crate::window::LumenWindow;
 
+fn setting_section_label(title: &str, pal: &ThemePalette) -> gpui::Div {
+    div()
+        .px(scaled_px(8.0))
+        .pt(scaled_px(6.0))
+        .pb(scaled_px(2.0))
+        .text_size(scaled_px(11.5))
+        .font_weight(FW_SEMIBOLD)
+        .text_color(pal.text_subtle)
+        .child(title.to_owned())
+}
+
+fn setting_row(
+    label: impl Into<gpui::SharedString>,
+    subtitle: Option<&str>,
+    right: impl IntoElement,
+    pal: &ThemePalette,
+) -> gpui::Div {
+    let mut left = div()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(scaled_px(2.0))
+        .child(
+            div()
+                .text_size(scaled_px(13.0))
+                .font_weight(FW_MEDIUM)
+                .text_color(pal.text)
+                .child(label.into()),
+        );
+    if let Some(sub) = subtitle {
+        left = left.child(
+            div()
+                .text_size(scaled_px(11.0))
+                .text_color(pal.text_subtle)
+                .child(sub.to_owned()),
+        );
+    }
+    div()
+        .w_full()
+        .px(scaled_px(8.0))
+        .py(scaled_px(5.0))
+        .rounded(scaled_px(6.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(scaled_px(16.0))
+        .child(left)
+        .child(div().flex_shrink_0().child(right))
+}
+
 pub fn render_active_dialog(
     win: &mut LumenWindow,
     pal: &ThemePalette,
@@ -1324,17 +1375,37 @@ pub fn render_active_dialog(
             let s = &win.services.settings;
             let idx_stats = win.services.index.stats();
             let is_default_exp = lumen_platform::shell::is_registered_as_default_explorer();
+            let st = win.services.updater.status();
+            let ready_ver = match &st {
+                lumen_platform::updater::UpdateStatus::ReadyToApply { version } => {
+                    Some(version.clone())
+                }
+                _ => None,
+            };
+            let upd_status_txt = match st {
+                lumen_platform::updater::UpdateStatus::Checking => "检查中…".to_owned(),
+                lumen_platform::updater::UpdateStatus::Downloading { version } => {
+                    format!("下载中 v{version}…")
+                }
+                lumen_platform::updater::UpdateStatus::ReadyToApply { version } => {
+                    format!("立即切换 v{version}")
+                }
+                lumen_platform::updater::UpdateStatus::UpToDate => {
+                    format!("v{} 已是最新", lumen_platform::updater::CURRENT_VERSION)
+                }
+                _ => format!("v{}", lumen_platform::updater::CURRENT_VERSION),
+            };
+
             let el = div()
                 .flex()
                 .flex_col()
                 .gap(scaled_px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child("设为默认文件夹与磁盘打开程序（仅当前用户，可随时还原）"))
-                        .child(switch_control("st-defexp", is_default_exp, pal).on_click(cx.listener(move |this, _, _, cx| {
+                .child(setting_section_label("系统集成与自动更新", pal))
+                .child(setting_row(
+                    "设为默认资源管理器",
+                    Some("接管当前用户的文件夹与磁盘打开方式，可随时还原"),
+                    switch_control("st-defexp", is_default_exp, pal).on_click(cx.listener(
+                        move |this, _, _, cx| {
                             let target = !is_default_exp;
                             match lumen_platform::shell::set_default_explorer(target) {
                                 Ok(()) => this.push_toast(
@@ -1348,369 +1419,280 @@ pub fn render_active_dialog(
                                 Err(e) => this.push_error(format!("切换系统集成失败：{e}"), cx),
                             }
                             cx.notify();
-                        }))),
-                )
-                .child(
+                        },
+                    )),
+                    pal,
+                ))
+                .child(setting_row(
+                    "系统「打开 / 保存」弹窗快捷跳转",
+                    Some("在第三方应用保存或上传弹窗旁显示目录直达栏 (Ctrl+G)"),
+                    switch_control("st-dlgjump", s.dialog_quick_jump, pal).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.services.settings.dialog_quick_jump;
+                            this.services.settings.dialog_quick_jump = next;
+                            let _ = this.services.settings.save();
+                            this.sync_dialog_jump_snapshot();
+                            this.push_toast(
+                                if next {
+                                    "已开启弹窗快捷跳转（系统保存/打开窗可按 Ctrl+G 或点击直达当前目录）"
+                                } else {
+                                    "已关闭系统弹窗快捷跳转"
+                                },
+                                cx,
+                            );
+                            cx.notify();
+                        }),
+                    ),
+                    pal,
+                ))
+                .child(setting_row(
+                    "后台自动无感更新",
+                    Some("静默下载并校验新版，关闭或下次启动时自动生效"),
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap(scaled_px(10.0))
                         .child(
                             div()
-                                .text_size(scaled_px(13.0))
-                                .text_color(pal.text)
-                                .child("在系统「打开 / 保存」弹窗旁显示快捷跳转栏 (Ctrl+G)"),
+                                .id("st-upd-act")
+                                .text_size(scaled_px(12.0))
+                                .whitespace_nowrap()
+                                .text_color(if ready_ver.is_some() {
+                                    pal.accent
+                                } else {
+                                    pal.text_subtle
+                                })
+                                .when(ready_ver.is_some(), |d| {
+                                    d.cursor_pointer().on_click(cx.listener(|this, _, _, _| {
+                                        this.save_session();
+                                        lumen_platform::updater::restart_with_staged_update();
+                                    }))
+                                })
+                                .child(upd_status_txt),
                         )
-                        .child(switch_control("st-dlgjump", s.dialog_quick_jump, pal).on_click(
+                        .child(switch_control("st-autoupd", s.auto_update, pal).on_click(
                             cx.listener(|this, _, _, cx| {
-                                let next = !this.services.settings.dialog_quick_jump;
-                                this.services.settings.dialog_quick_jump = next;
+                                let next = !this.services.settings.auto_update;
+                                this.services.settings.auto_update = next;
+                                this.services.updater.set_enabled(next);
                                 let _ = this.services.settings.save();
-                                this.sync_dialog_jump_snapshot();
                                 this.push_toast(
                                     if next {
-                                        "已开启弹窗快捷跳转（系统保存/打开窗可按 Ctrl+G 或点击直达当前目录）"
+                                        "已开启后台自动无感更新"
                                     } else {
-                                        "已关闭系统弹窗快捷跳转"
+                                        "已暂停自动更新"
                                     },
                                     cx,
                                 );
                                 cx.notify();
                             }),
                         )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(scaled_px(8.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_size(scaled_px(13.0))
-                                .text_color(pal.text)
-                                .child("自动无感更新（后台静默下载，关闭或下次启动生效）"),
-                        )
-                        .child({
-                            let st = win.services.updater.status();
-                            let ready_ver = match &st {
-                                lumen_platform::updater::UpdateStatus::ReadyToApply { version } => {
-                                    Some(version.clone())
-                                }
-                                _ => None,
-                            };
-                            let status_txt = match st {
-                                lumen_platform::updater::UpdateStatus::Checking => {
-                                    "检查中…".to_owned()
-                                }
-                                lumen_platform::updater::UpdateStatus::Downloading { version } => {
-                                    format!("下载中 v{version}…")
-                                }
-                                lumen_platform::updater::UpdateStatus::ReadyToApply { version } => {
-                                    format!("立即切换 v{version}")
-                                }
-                                lumen_platform::updater::UpdateStatus::UpToDate => {
-                                    format!("v{} 已是最新", lumen_platform::updater::CURRENT_VERSION)
-                                }
-                                _ => format!("v{}", lumen_platform::updater::CURRENT_VERSION),
-                            };
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(scaled_px(8.0))
-                                .child(
-                                    div()
-                                        .id("st-upd-act")
-                                        .text_size(scaled_px(11.5))
-                                        .whitespace_nowrap()
-                                        .text_color(if ready_ver.is_some() {
-                                            pal.accent
-                                        } else {
-                                            pal.text_subtle
-                                        })
-                                        .when(ready_ver.is_some(), |d| {
-                                            d.cursor_pointer().on_click(cx.listener(|this, _, _, _| {
-                                                this.save_session();
-                                                lumen_platform::updater::restart_with_staged_update();
-                                            }))
-                                        })
-                                        .child(status_txt),
-                                )
-                                .child(switch_control("st-autoupd", s.auto_update, pal).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let next = !this.services.settings.auto_update;
-                                        this.services.settings.auto_update = next;
-                                        this.services.updater.set_enabled(next);
+                    pal,
+                ))
+                .child(div().py(scaled_px(2.0)).child(hairline_h(pal)))
+                .child(setting_section_label("外观与视图", pal))
+                .child(setting_row(
+                    "外观主题",
+                    None,
+                    div().flex().items_center().gap(scaled_px(6.0)).children(
+                        [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, tm)| {
+                                toolbar_chip(("st-tm", i), tm.label_zh(), s.theme == tm, pal).on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.services.settings.theme = tm;
+                                        this.apply_theme_and_scale(window);
                                         let _ = this.services.settings.save();
-                                        this.push_toast(
-                                            if next {
-                                                "已开启后台自动无感更新"
-                                            } else {
-                                                "已暂停自动更新"
-                                            },
-                                            cx,
-                                        );
                                         cx.notify();
-                                    }),
+                                    },
                                 ))
+                            }),
+                    ),
+                    pal,
+                ))
+                .child(setting_row(
+                    "界面缩放",
+                    None,
+                    div().flex().items_center().gap(scaled_px(5.0)).children(
+                        SCALES.into_iter().enumerate().map(|(i, pct)| {
+                            toolbar_chip(("st-sc", i), format!("{pct}%"), s.scale_pct == pct, pal).on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.services.settings.scale_pct = pct;
+                                    this.apply_theme_and_scale(window);
+                                    let _ = this.services.settings.save();
+                                    cx.notify();
+                                },
+                            ))
                         }),
-                )
-                .child(hairline_h(pal))
-                .child(
+                    ),
+                    pal,
+                ))
+                .child(setting_row(
+                    "列表紧凑度",
+                    None,
+                    div().flex().items_center().gap(scaled_px(6.0)).children(
+                        [Density::Compact, Density::Standard, Density::Comfortable]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, dn)| {
+                                toolbar_chip(("st-dn", i), dn.label_zh(), s.density == dn, pal).on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.services.settings.density = dn;
+                                        let _ = this.services.settings.save();
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    ),
+                    pal,
+                ))
+                .child(setting_row(
+                    "默认文件视图",
+                    None,
+                    div().flex().items_center().gap(scaled_px(6.0)).children(
+                        [
+                            (lumen_core::ViewMode::Grid, "图标"),
+                            (lumen_core::ViewMode::Details, "列表"),
+                            (lumen_core::ViewMode::Columns, "分栏"),
+                            (lumen_core::ViewMode::Gallery, "画廊"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (vm, lbl))| {
+                            toolbar_chip(("st-vm", i), lbl, s.default_view_mode == vm, pal).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.set_pane_view_mode(vm, cx);
+                                },
+                            ))
+                        }),
+                    ),
+                    pal,
+                ))
+                .child(setting_row(
+                    "列表显示列",
+                    None,
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("外观主题"))
-                        .child(
-                            div().flex().items_center().gap(scaled_px(6.0)).children(
-                                [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, tm)| {
-                                        toolbar_chip(("st-tm", i), tm.label_zh(), s.theme == tm, pal).on_click(cx.listener(
-                                            move |this, _, window, cx| {
-                                                this.services.settings.theme = tm;
-                                                this.apply_theme_and_scale(window);
-                                                let _ = this.services.settings.save();
-                                                cx.notify();
-                                            },
-                                        ))
-                                    }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("界面缩放"))
-                        .child(
-                            div().flex().items_center().gap(scaled_px(4.0)).children(
-                                SCALES.into_iter().enumerate().map(|(i, pct)| {
-                                    toolbar_chip(("st-sc", i), format!("{pct}%"), s.scale_pct == pct, pal).on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.services.settings.scale_pct = pct;
-                                            this.apply_theme_and_scale(window);
-                                            let _ = this.services.settings.save();
-                                            cx.notify();
-                                        },
-                                    ))
-                                }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("列表紧凑度"))
-                        .child(
-                            div().flex().items_center().gap(scaled_px(6.0)).children(
-                                [Density::Compact, Density::Standard, Density::Comfortable]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, dn)| {
-                                        toolbar_chip(("st-dn", i), dn.label_zh(), s.density == dn, pal).on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                this.services.settings.density = dn;
-                                                let _ = this.services.settings.save();
-                                                cx.notify();
-                                            },
-                                        ))
-                                    }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("默认文件视图"))
-                        .child(
-                            div().flex().items_center().gap(scaled_px(6.0)).children(
-                                [
-                                    (lumen_core::ViewMode::Grid, "图标"),
-                                    (lumen_core::ViewMode::Details, "列表"),
-                                    (lumen_core::ViewMode::Columns, "分栏"),
-                                    (lumen_core::ViewMode::Gallery, "画廊"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (vm, lbl))| {
-                                    toolbar_chip(("st-vm", i), lbl, s.default_view_mode == vm, pal).on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.set_pane_view_mode(vm, cx);
-                                        },
-                                    ))
-                                }),
-                            ),
-                        ),
-                )
-                .child(hairline_h(pal))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("显示隐藏文件与文件夹"))
-                        .child(switch_control("st-hid", s.show_hidden, pal).on_click(cx.listener(|this, _, _, cx| {
-                            this.execute_command_no_win(CommandId::ToggleHidden, cx);
-                        }))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("文件夹始终排在文件之前"))
-                        .child(switch_control("st-ff", s.folders_first, pal).on_click(cx.listener(|this, _, _, cx| {
-                            this.services.settings.folders_first = !this.services.settings.folders_first;
-                            let ff = this.services.settings.folders_first;
-                            for t in &mut this.tabs {
-                                t.left.sort.folders_first = ff;
-                                t.left.recompute_visible();
-                                if let Some(ref mut r) = t.right {
-                                    r.sort.folders_first = ff;
-                                    r.recompute_visible();
-                                }
+                        .gap(scaled_px(6.0))
+                        .child(toolbar_chip("st-cm", "修改时间", s.columns.show_modified, pal).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.services.settings.columns.show_modified = !this.services.settings.columns.show_modified;
+                                let _ = this.services.settings.save();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_chip("st-ck", "类型", s.columns.show_kind, pal).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.services.settings.columns.show_kind = !this.services.settings.columns.show_kind;
+                                let _ = this.services.settings.save();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_chip("st-cmed", "媒体信息", s.columns.show_media, pal).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.services.settings.columns.show_media = !this.services.settings.columns.show_media;
+                                let _ = this.services.settings.save();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_chip("st-csz", "大小", s.columns.show_size, pal).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.services.settings.columns.show_size = !this.services.settings.columns.show_size;
+                                let _ = this.services.settings.save();
+                                cx.notify();
+                            }),
+                        )),
+                    pal,
+                ))
+                .child(div().py(scaled_px(2.0)).child(hairline_h(pal)))
+                .child(setting_section_label("浏览与文件安全", pal))
+                .child(setting_row(
+                    "显示隐藏文件与文件夹",
+                    None,
+                    switch_control("st-hid", s.show_hidden, pal).on_click(cx.listener(|this, _, _, cx| {
+                        this.execute_command_no_win(CommandId::ToggleHidden, cx);
+                    })),
+                    pal,
+                ))
+                .child(setting_row(
+                    "文件夹始终排在文件之前",
+                    None,
+                    switch_control("st-ff", s.folders_first, pal).on_click(cx.listener(|this, _, _, cx| {
+                        this.services.settings.folders_first = !this.services.settings.folders_first;
+                        let ff = this.services.settings.folders_first;
+                        for t in &mut this.tabs {
+                            t.left.sort.folders_first = ff;
+                            t.left.recompute_visible();
+                            if let Some(ref mut r) = t.right {
+                                r.sort.folders_first = ff;
+                                r.recompute_visible();
                             }
-                            let _ = this.services.settings.save();
-                            cx.notify();
-                        }))),
-                )
+                        }
+                        let _ = this.services.settings.save();
+                        cx.notify();
+                    })),
+                    pal,
+                ))
+                .child(setting_row(
+                    "启动时恢复上次打开的标签页",
+                    None,
+                    switch_control("st-sess", s.restore_last_session, pal).on_click(cx.listener(|this, _, _, cx| {
+                        this.services.settings.restore_last_session = !this.services.settings.restore_last_session;
+                        let _ = this.services.settings.save();
+                        cx.notify();
+                    })),
+                    pal,
+                ))
+                .child(setting_row(
+                    "复制/移动后校验文件完整性",
+                    None,
+                    div().flex().items_center().gap(scaled_px(6.0)).children(
+                        [
+                            (VerifyMode::Off, "关闭"),
+                            (VerifyMode::Quick, "快速大小"),
+                            (VerifyMode::FullSha256, "SHA-256"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (vm, lbl))| {
+                            toolbar_chip(("st-vf", i), lbl, s.verify_after_copy == vm, pal).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.services.settings.verify_after_copy = vm;
+                                    let _ = this.services.settings.save();
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    ),
+                    pal,
+                ))
+                .child(div().py(scaled_px(2.0)).child(hairline_h(pal)))
+                .child(setting_section_label("全盘索引与配置备份", pal))
+                .child(setting_row(
+                    format!("全盘文件名索引：{} 条（去重名称 {}）", idx_stats.total_items, idx_stats.unique_names),
+                    Some(&idx_stats.message),
+                    action_button("st-reidx", "重建索引", ButtonTone::Secondary, idx_stats.indexing, pal)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.services.index.load_or_build_async(None);
+                            this.push_toast("正在后台重建全盘索引…", cx);
+                        })),
+                    pal,
+                ))
                 .child(
                     div()
+                        .px(scaled_px(8.0))
+                        .pt(scaled_px(10.0))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("启动时恢复上次打开的标签页"))
-                        .child(switch_control("st-sess", s.restore_last_session, pal).on_click(cx.listener(|this, _, _, cx| {
-                            this.services.settings.restore_last_session = !this.services.settings.restore_last_session;
-                            let _ = this.services.settings.save();
-                            cx.notify();
-                        }))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("复制/移动后校验文件完整性"))
-                        .child(
-                            div().flex().items_center().gap(scaled_px(6.0)).children(
-                                [
-                                    (VerifyMode::Off, "关闭"),
-                                    (VerifyMode::Quick, "快速大小"),
-                                    (VerifyMode::FullSha256, "SHA-256"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (vm, lbl))| {
-                                    toolbar_chip(("st-vf", i), lbl, s.verify_after_copy == vm, pal).on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.services.settings.verify_after_copy = vm;
-                                            let _ = this.services.settings.save();
-                                            cx.notify();
-                                        },
-                                    ))
-                                }),
-                            ),
-                        ),
-                )
-                .child(hairline_h(pal))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(scaled_px(13.0)).text_color(pal.text).child("列表显示列"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(scaled_px(6.0))
-                                .child(toolbar_chip("st-cm", "修改时间", s.columns.show_modified, pal).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.services.settings.columns.show_modified = !this.services.settings.columns.show_modified;
-                                        let _ = this.services.settings.save();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toolbar_chip("st-ck", "类型", s.columns.show_kind, pal).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.services.settings.columns.show_kind = !this.services.settings.columns.show_kind;
-                                        let _ = this.services.settings.save();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toolbar_chip("st-cmed", "媒体信息", s.columns.show_media, pal).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.services.settings.columns.show_media = !this.services.settings.columns.show_media;
-                                        let _ = this.services.settings.save();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(toolbar_chip("st-csz", "大小", s.columns.show_size, pal).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.services.settings.columns.show_size = !this.services.settings.columns.show_size;
-                                        let _ = this.services.settings.save();
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(scaled_px(8.0))
+                        .gap(scaled_px(12.0))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(scaled_px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(scaled_px(13.0))
-                                        .text_color(pal.text)
-                                        .child(format!("全盘文件名索引：{} 条（去重名称 {}）", idx_stats.total_items, idx_stats.unique_names)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(scaled_px(11.0))
-                                        .text_color(pal.text_subtle)
-                                        .child(idx_stats.message),
-                                ),
-                        )
-                        .child(
-                            action_button("st-reidx", "重建索引", ButtonTone::Secondary, idx_stats.indexing, pal)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.services.index.load_or_build_async(None);
-                                    this.push_toast("正在后台重建全盘索引…", cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(scaled_px(8.0))
-                        .pt(scaled_px(2.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_size(scaled_px(11.0))
+                                .text_size(scaled_px(11.5))
                                 .text_color(pal.text_subtle)
                                 .child("详细属性与校验：Alt+Enter · 按 Esc 关闭设置"),
                         )
@@ -1719,7 +1701,7 @@ pub fn render_active_dialog(
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(scaled_px(6.0))
+                                .gap(scaled_px(8.0))
                                 .child(
                                     action_button("st-exp", "导出配置", ButtonTone::Secondary, false, pal)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1754,7 +1736,7 @@ pub fn render_active_dialog(
                         ),
                 )
                 .into_any_element();
-            ("设置".to_owned(), 580.0, el)
+            ("设置".to_owned(), 640.0, el)
         }
     };
 
@@ -1776,14 +1758,14 @@ pub fn render_active_dialog(
                 .w(scaled_px(width_px))
                 .max_w(gpui::relative(0.92))
                 .max_h(gpui::relative(0.92))
-                .p(scaled_px(14.0))
+                .p(scaled_px(18.0))
                 .rounded(scaled_px(12.0))
                 .bg(pal.elevated)
                 .border_1()
                 .border_color(pal.line_strong)
                 .flex()
                 .flex_col()
-                .gap(scaled_px(8.0))
+                .gap(scaled_px(10.0))
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
