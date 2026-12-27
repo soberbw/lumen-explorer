@@ -1379,6 +1379,84 @@ pub fn render_active_dialog(
                             }),
                         )),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(scaled_px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(scaled_px(13.0))
+                                .text_color(pal.text)
+                                .child("自动无感更新（后台静默下载，关闭或下次启动生效）"),
+                        )
+                        .child({
+                            let st = win.services.updater.status();
+                            let ready_ver = match &st {
+                                lumen_platform::updater::UpdateStatus::ReadyToApply { version } => {
+                                    Some(version.clone())
+                                }
+                                _ => None,
+                            };
+                            let status_txt = match st {
+                                lumen_platform::updater::UpdateStatus::Checking => {
+                                    "检查中…".to_owned()
+                                }
+                                lumen_platform::updater::UpdateStatus::Downloading { version } => {
+                                    format!("下载中 v{version}…")
+                                }
+                                lumen_platform::updater::UpdateStatus::ReadyToApply { version } => {
+                                    format!("立即切换 v{version}")
+                                }
+                                lumen_platform::updater::UpdateStatus::UpToDate => {
+                                    format!("v{} 已是最新", lumen_platform::updater::CURRENT_VERSION)
+                                }
+                                _ => format!("v{}", lumen_platform::updater::CURRENT_VERSION),
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(8.0))
+                                .child(
+                                    div()
+                                        .id("st-upd-act")
+                                        .text_size(scaled_px(11.5))
+                                        .whitespace_nowrap()
+                                        .text_color(if ready_ver.is_some() {
+                                            pal.accent
+                                        } else {
+                                            pal.text_subtle
+                                        })
+                                        .when(ready_ver.is_some(), |d| {
+                                            d.cursor_pointer().on_click(cx.listener(|this, _, _, _| {
+                                                this.save_session();
+                                                lumen_platform::updater::restart_with_staged_update();
+                                            }))
+                                        })
+                                        .child(status_txt),
+                                )
+                                .child(switch_control("st-autoupd", s.auto_update, pal).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let next = !this.services.settings.auto_update;
+                                        this.services.settings.auto_update = next;
+                                        this.services.updater.set_enabled(next);
+                                        let _ = this.services.settings.save();
+                                        this.push_toast(
+                                            if next {
+                                                "已开启后台自动无感更新"
+                                            } else {
+                                                "已暂停自动更新"
+                                            },
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }),
+                                ))
+                        }),
+                )
                 .child(hairline_h(pal))
                 .child(
                     div()

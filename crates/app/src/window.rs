@@ -43,6 +43,7 @@ use lumen_platform::transfer::{
     ConflictAction, TransferControl, TransferOp, build_transfer_plan, detect_conflicts,
     execute_transfer,
 };
+use lumen_platform::updater::UpdateStatus;
 use lumen_ui::theme::{
     FW_MEDIUM, FW_SEMIBOLD, ThemePalette, UI_FONT, hex, scaled_px, set_dark_active, set_scale_pct,
 };
@@ -7423,6 +7424,31 @@ impl LumenWindow {
                     .flex()
                     .items_center()
                     .gap(scaled_px(12.0))
+                    .when_some(
+                        match self.services.updater.status() {
+                            UpdateStatus::ReadyToApply { version } => Some(version),
+                            _ => None,
+                        },
+                        |d, ver| {
+                            d.child(
+                                div()
+                                    .id("sb-upd-ready")
+                                    .px(scaled_px(8.0))
+                                    .py(scaled_px(2.0))
+                                    .rounded(scaled_px(4.0))
+                                    .bg(pal.accent_soft)
+                                    .text_color(pal.accent)
+                                    .font_weight(FW_SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.save_session();
+                                        lumen_platform::updater::restart_with_staged_update();
+                                    }))
+                                    .child(format!("新版本 v{ver} 已就绪 · 点击切换")),
+                            )
+                        },
+                    )
                     .when_some(active_job, |d, j| {
                         let done = j.ctrl.done_bytes.load(Ordering::Relaxed);
                         let pct = if j.total_bytes > 0 {
@@ -8253,4 +8279,5 @@ pub fn open_main_window(initial_paths: Vec<PathBuf>) {
             move |window, cx| cx.new(|cx| LumenWindow::new(initial_paths, settings, window, cx)),
         );
     });
+    lumen_platform::updater::apply_staged_on_exit();
 }

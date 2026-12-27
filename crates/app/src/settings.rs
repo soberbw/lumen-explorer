@@ -124,6 +124,8 @@ pub struct AppSettings {
     pub favorites_quick_seeded: bool,
     #[serde(default = "default_true")]
     pub dialog_quick_jump: bool,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
 }
 
 impl Default for AppSettings {
@@ -160,6 +162,7 @@ impl Default for AppSettings {
             folder_prefs: HashMap::new(),
             favorites_quick_seeded: true,
             dialog_quick_jump: true,
+            auto_update: true,
         }
     }
 }

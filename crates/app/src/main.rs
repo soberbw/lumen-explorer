@@ -29,6 +29,10 @@ fn main() {
         return;
     }
 
+    if lumen_platform::updater::prepare_and_apply_on_startup(&args) {
+        return;
+    }
+
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut shell_forward: Vec<String> = Vec::new();
     let mut idx = 0usize;

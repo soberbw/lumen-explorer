@@ -10,5 +10,6 @@ pub mod recycle;
 pub mod shell;
 pub mod thumbs;
 pub mod transfer;
+pub mod updater;
 pub mod usn;
 pub mod wide;
