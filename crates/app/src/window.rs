@@ -63,6 +63,38 @@ use crate::state::{
     build_archive_entries_for_dir, rgba_to_render_image,
 };
 
+fn favorite_place_icon(name: &str, path: &Path, pal: &ThemePalette) -> (UiIcon, gpui::Hsla) {
+    static KNOWN: std::sync::OnceLock<Vec<(&'static str, PathBuf)>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(|| {
+        lumen_platform::drives::system_quick_places()
+            .into_iter()
+            .map(|q| (q.id, q.path))
+            .collect()
+    });
+    let matched_id = known
+        .iter()
+        .find(|(_, p)| p == path)
+        .map(|(id, _)| *id)
+        .or_else(|| match name {
+            "桌面" | "Desktop" => Some("desktop"),
+            "下载" | "Downloads" => Some("downloads"),
+            "文档" | "Documents" => Some("documents"),
+            "图片" | "Pictures" => Some("pictures"),
+            "视频" | "Videos" => Some("videos"),
+            "音乐" | "Music" => Some("music"),
+            _ => None,
+        });
+    match matched_id {
+        Some("desktop") => (UiIcon::Desktop, pal.accent),
+        Some("downloads") => (UiIcon::Downloads, pal.accent),
+        Some("documents") => (UiIcon::Documents, pal.accent),
+        Some("pictures") => (UiIcon::Pictures, pal.accent),
+        Some("videos") => (UiIcon::Videos, pal.accent),
+        Some("music") => (UiIcon::Music, pal.accent),
+        _ => (UiIcon::Folder, pal.category_color(FileCategory::Folder)),
+    }
+}
+
 #[derive(Clone)]
 pub struct ContextMenuState {
     pub x: f32,
@@ -4363,7 +4395,7 @@ impl LumenWindow {
                                     .items_center()
                                     .whitespace_nowrap()
                                     .text_size(scaled_px(12.0))
-                                    .font_weight(if active { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                                    .font_weight(if active { FW_SEMIBOLD } else { FW_MEDIUM })
                                     .text_color(if active { pal.accent } else { pal.text_muted })
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(pal.text))
@@ -4423,7 +4455,7 @@ impl LumenWindow {
                         .truncate()
                         .whitespace_nowrap()
                         .text_size(scaled_px(13.0))
-                        .font_weight(if active { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                        .font_weight(if active { FW_SEMIBOLD } else { FW_MEDIUM })
                         .text_color(if active { pal.accent } else { pal.text })
                         .child(label),
                 )
@@ -4484,6 +4516,7 @@ impl LumenWindow {
                         let active = cur_loc.as_path() == Some(&f.path);
                         let p = f.path.clone();
                         let p_rm = f.path.clone();
+                        let (fav_ic, fav_col) = favorite_place_icon(&f.name, &f.path, pal);
                         div()
                             .flex()
                             .items_center()
@@ -4492,8 +4525,8 @@ impl LumenWindow {
                                 div().min_w_0().flex_1().child(
                                     nav_row(
                                         ("sb-fav", i),
-                                        UiIcon::Folder,
-                                        pal.category_color(FileCategory::Folder),
+                                        fav_ic,
+                                        fav_col,
                                         f.name,
                                         active,
                                     )
@@ -4571,7 +4604,7 @@ impl LumenWindow {
                                         div()
                                             .whitespace_nowrap()
                                             .text_size(scaled_px(11.5))
-                                            .font_weight(if active { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                                            .font_weight(if active { FW_SEMIBOLD } else { FW_MEDIUM })
                                             .text_color(if active { pal.accent } else { pal.text })
                                             .child(tag.label_zh()),
                                     )
@@ -4684,11 +4717,24 @@ impl LumenWindow {
                                         div()
                                             .min_w_0()
                                             .flex_1()
-                                            .truncate()
-                                            .text_size(scaled_px(12.0))
-                                            .font_weight(FW_MEDIUM)
-                                            .text_color(if active { pal.accent } else { pal.text })
-                                            .child(d.display_name()),
+                                            .flex()
+                                            .items_center()
+                                            .gap(scaled_px(6.0))
+                                            .child(ui_icon(
+                                                UiIcon::Drive,
+                                                13.0,
+                                                if active { pal.accent } else { pal.text_muted },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(scaled_px(12.0))
+                                                    .font_weight(if active { FW_SEMIBOLD } else { FW_MEDIUM })
+                                                    .text_color(if active { pal.accent } else { pal.text })
+                                                    .child(d.display_name()),
+                                            ),
                                     )
                                     .when(is_rem, |b| {
                                         b.child(
@@ -5147,6 +5193,7 @@ impl LumenWindow {
                             .gap(scaled_px(10.0))
                             .children(favs.into_iter().enumerate().map(|(i, fav)| {
                                 let p = fav.path.clone();
+                                let (fav_ic, fav_col) = favorite_place_icon(&fav.name, &fav.path, pal);
                                 div()
                                     .id(("hm-fav", i))
                                     .px(scaled_px(14.0))
@@ -5164,11 +5211,7 @@ impl LumenWindow {
                                     .flex()
                                     .items_center()
                                     .gap(scaled_px(8.0))
-                                    .child(ui_icon(
-                                        UiIcon::Folder,
-                                        16.0,
-                                        pal.category_color(FileCategory::Folder),
-                                    ))
+                                    .child(ui_icon(fav_ic, 16.0, fav_col))
                                     .child(
                                         div()
                                             .whitespace_nowrap()
@@ -6631,7 +6674,7 @@ impl LumenWindow {
                                                                 .min_w_0()
                                                                 .truncate()
                                                                 .text_size(scaled_px(13.0))
-                                                                .font_weight(if is_path_sel { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                                                                .font_weight(if is_path_sel { FW_SEMIBOLD } else { FW_MEDIUM })
                                                                 .text_color(if is_path_sel && is_active_col {
                                                                     pal_copy.accent
                                                                 } else {
@@ -7811,6 +7854,7 @@ impl gpui::Render for LumenWindow {
             .bg(pal.surface)
             .text_color(pal.text)
             .font_family(UI_FONT)
+            .font_weight(FW_MEDIUM)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_drag_move::<DraggedPaths>(cx.listener(|_this, ev: &gpui::DragMoveEvent<DraggedPaths>, window, cx| {
                 if is_external_drag_active() {

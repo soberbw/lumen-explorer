@@ -5,7 +5,7 @@ use gpui::{FontFeatures, FontWeight, Hsla, Pixels, px, rgb};
 use lumen_core::FileCategory;
 
 pub const UI_FONT: &str = "HarmonyOS Sans SC";
-pub const MONO_FONT: &str = "Cascadia Mono";
+pub const MONO_FONT: &str = "HarmonyOS Sans SC";
 
 static SCALE_PCT: AtomicU32 = AtomicU32::new(100);
 static DARK_ACTIVE: AtomicBool = AtomicBool::new(false);

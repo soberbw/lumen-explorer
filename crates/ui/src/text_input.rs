@@ -515,6 +515,7 @@ impl gpui::Element for TextCanvas {
 
         let mut style = window.text_style();
         style.font_family = UI_FONT.into();
+        style.font_weight = crate::theme::FW_MEDIUM;
         style.font_features = ui_font_features();
 
         let run = TextRun {
