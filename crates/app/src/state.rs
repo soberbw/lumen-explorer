@@ -13,6 +13,7 @@ use lumen_core::undo::UndoStack;
 use lumen_core::{AspectFilter, Entry, EntryKind, FileCategory, FilterSpec, SortSpec, TagStore, ViewMode};
 use lumen_formats::archive::ArchiveEntryInfo;
 use lumen_index::GlobalIndex;
+use lumen_platform::dialog_jump::{DialogJumpService, DialogJumpSnapshot};
 use lumen_platform::drives::DriveInfo;
 use lumen_platform::paths::app_data_dir;
 use lumen_platform::thumbs::ThumbnailRgba;
@@ -506,6 +507,7 @@ pub struct SharedServices {
     pub shelf: Vec<PathBuf>,
     pub tags: TagStore,
     pub jobs: Vec<ActiveTransferJob>,
+    pub dialog_jump: DialogJumpService,
     pub next_id: u64,
 }
 
@@ -515,6 +517,12 @@ impl SharedServices {
         index.load_or_build_async(None);
         let drives = lumen_platform::drives::list_drives();
         let tags = TagStore::load(&Self::tags_file_path());
+        let dialog_jump = DialogJumpService::start(DialogJumpSnapshot {
+            enabled: settings.dialog_quick_jump,
+            dark_mode: false,
+            primary: settings.favorites.first().map(|f| f.path.clone()),
+            tabs: Vec::new(),
+        });
         Self {
             index,
             undo: UndoStack::default(),
@@ -527,6 +535,7 @@ impl SharedServices {
             shelf: Vec::new(),
             tags,
             jobs: Vec::new(),
+            dialog_jump,
             next_id: 1,
         }
     }

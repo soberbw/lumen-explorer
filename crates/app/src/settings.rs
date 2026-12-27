@@ -92,6 +92,10 @@ fn default_false() -> bool {
     false
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -118,6 +122,8 @@ pub struct AppSettings {
     pub folder_prefs: HashMap<String, FolderViewPref>,
     #[serde(default = "default_false")]
     pub favorites_quick_seeded: bool,
+    #[serde(default = "default_true")]
+    pub dialog_quick_jump: bool,
 }
 
 impl Default for AppSettings {
@@ -153,6 +159,7 @@ impl Default for AppSettings {
             last_tabs: Vec::new(),
             folder_prefs: HashMap::new(),
             favorites_quick_seeded: true,
+            dialog_quick_jump: true,
         }
     }
 }

@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod dedup;
+pub mod dialog_jump;
 pub mod drives;
 pub mod foldersize;
 pub mod listing;

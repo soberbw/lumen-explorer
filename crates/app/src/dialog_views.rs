@@ -1350,6 +1350,35 @@ pub fn render_active_dialog(
                             cx.notify();
                         }))),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(scaled_px(13.0))
+                                .text_color(pal.text)
+                                .child("在系统「打开 / 保存」弹窗旁显示快捷跳转栏 (Ctrl+G)"),
+                        )
+                        .child(switch_control("st-dlgjump", s.dialog_quick_jump, pal).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let next = !this.services.settings.dialog_quick_jump;
+                                this.services.settings.dialog_quick_jump = next;
+                                let _ = this.services.settings.save();
+                                this.sync_dialog_jump_snapshot();
+                                this.push_toast(
+                                    if next {
+                                        "已开启弹窗快捷跳转（系统保存/打开窗可按 Ctrl+G 或点击直达当前目录）"
+                                    } else {
+                                        "已关闭系统弹窗快捷跳转"
+                                    },
+                                    cx,
+                                );
+                                cx.notify();
+                            }),
+                        )),
+                )
                 .child(hairline_h(pal))
                 .child(
                     div()

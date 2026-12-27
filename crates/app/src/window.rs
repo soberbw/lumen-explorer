@@ -605,6 +605,7 @@ impl LumenWindow {
 
         win.services.settings.preview_open = true;
         win.apply_theme_and_scale(window);
+        win.sync_dialog_jump_snapshot();
         let tab_count = win.tabs.len();
         for idx in 0..tab_count {
             win.reload_pane(idx, PaneSide::Left, cx);
@@ -629,6 +630,59 @@ impl LumenWindow {
                 apply_window_theme_and_backdrop(h.hwnd.get(), dark, self.services.settings.use_mica);
             }
         }
+        self.sync_dialog_jump_snapshot();
+    }
+
+    pub fn sync_dialog_jump_snapshot(&self) {
+        fn pane_effective_dir(pane: &PaneState) -> Option<PathBuf> {
+            if pane.view_mode == ViewMode::Columns {
+                if let Some(col) = pane.columns.get(pane.active_col) {
+                    return Some(col.dir.clone());
+                }
+            }
+            pane.location.as_path().cloned()
+        }
+
+        let dark_mode = ThemePalette::current().dark;
+
+        let active_tab = self.active_tab_ref();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(d) = pane_effective_dir(active_tab.active_pane()) {
+            candidates.push(d);
+        }
+        let other = match active_tab.active_side {
+            PaneSide::Left => active_tab.right.as_ref(),
+            PaneSide::Right => Some(&active_tab.left),
+        };
+        if let Some(op) = other {
+            if let Some(d) = pane_effective_dir(op) {
+                candidates.push(d);
+            }
+        }
+        for (idx, t) in self.tabs.iter().enumerate() {
+            if idx == self.active_tab {
+                continue;
+            }
+            if let Some(d) = pane_effective_dir(t.active_pane()) {
+                candidates.push(d);
+            }
+        }
+        if candidates.is_empty() {
+            if let Some(fav) = self.services.settings.favorites.first() {
+                candidates.push(fav.path.clone());
+            }
+        }
+
+        let primary = candidates.first().cloned();
+        let tabs = candidates.into_iter().skip(1).collect();
+        self.services
+            .dialog_jump
+            .update_snapshot(lumen_platform::dialog_jump::DialogJumpSnapshot {
+                enabled: self.services.settings.dialog_quick_jump,
+                dark_mode,
+                primary,
+                tabs,
+            });
     }
 
     pub fn save_session(&mut self) {
@@ -7422,6 +7476,7 @@ impl LumenWindow {
 
 impl gpui::Render for LumenWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_dialog_jump_snapshot();
         let pal = ThemePalette::current();
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
