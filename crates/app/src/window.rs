@@ -8237,7 +8237,6 @@ fn location_breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
     }
 }
 
-const HMOS_REGULAR: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf");
 const HMOS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Medium.ttf");
 
 pub fn open_main_window(initial_paths: Vec<PathBuf>) {
@@ -8245,7 +8244,6 @@ pub fn open_main_window(initial_paths: Vec<PathBuf>) {
     let app = gpui::Application::with_platform(gpui_platform::current_platform(false));
     app.run(move |cx| {
         let _ = cx.text_system().add_fonts(vec![
-            std::borrow::Cow::Borrowed(HMOS_REGULAR),
             std::borrow::Cow::Borrowed(HMOS_MEDIUM),
         ]);
         let (avail_w, avail_h) = cx
