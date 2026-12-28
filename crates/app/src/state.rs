@@ -17,10 +17,19 @@ use lumen_platform::dialog_jump::{DialogJumpService, DialogJumpSnapshot};
 use lumen_platform::drives::DriveInfo;
 use lumen_platform::updater::UpdaterService;
 use lumen_platform::paths::app_data_dir;
-use lumen_platform::thumbs::ThumbnailRgba;
+use lumen_platform::thumbs::{PreviewBitmap, ThumbnailRgba};
 use lumen_platform::transfer::{TransferControl, TransferOp};
 
 use crate::settings::AppSettings;
+
+pub fn bgra_to_render_image(width: u32, height: u32, bgra: &[u8]) -> Option<Arc<RenderImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra.to_vec())?;
+    let frame = image::Frame::new(buf);
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
+}
 
 pub fn rgba_to_render_image(thumb: &ThumbnailRgba) -> Option<Arc<RenderImage>> {
     let mut raw = (*thumb.rgba).clone();
@@ -28,9 +37,95 @@ pub fn rgba_to_render_image(thumb: &ThumbnailRgba) -> Option<Arc<RenderImage>> {
     for px in raw.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    let buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(thumb.width, thumb.height, raw)?;
-    let frame = image::Frame::new(buf);
-    Some(Arc::new(RenderImage::new(smallvec::smallvec![frame])))
+    bgra_to_render_image(thumb.width, thumb.height, &raw)
+}
+
+#[derive(Clone)]
+pub struct CachedPreviewImage {
+    pub image: Arc<RenderImage>,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub decoded_max_px: u32,
+}
+
+#[derive(Default)]
+pub struct BoundedPreviewCache {
+    map: HashMap<(PathBuf, i64, u32), CachedPreviewImage>,
+    order: VecDeque<(PathBuf, i64, u32)>,
+    pub prefetching: HashSet<(PathBuf, u32)>,
+}
+
+impl BoundedPreviewCache {
+    const MAX_ENTRIES: usize = 24;
+
+    pub fn from_preview_bitmap(bmp: &PreviewBitmap, decoded_max_px: u32) -> Option<CachedPreviewImage> {
+        let image = bgra_to_render_image(bmp.width, bmp.height, &bmp.bgra)?;
+        Some(CachedPreviewImage {
+            image,
+            orig_width: bmp.orig_width,
+            orig_height: bmp.orig_height,
+            decoded_max_px,
+        })
+    }
+
+    pub fn get_best(&mut self, path: &Path, modified_ms: i64, min_px: u32) -> Option<CachedPreviewImage> {
+        let best_key = self
+            .map
+            .iter()
+            .filter(|((p, m, _), v)| p == path && *m == modified_ms && v.decoded_max_px >= min_px)
+            .max_by_key(|(_, v)| v.decoded_max_px)
+            .map(|(k, _)| k.clone())?;
+        self.touch(&best_key);
+        self.map.get(&best_key).cloned()
+    }
+
+    pub fn get_any(&self, path: &Path, modified_ms: i64) -> Option<CachedPreviewImage> {
+        self.map
+            .iter()
+            .filter(|((p, m, _), _)| p == path && *m == modified_ms)
+            .max_by_key(|(_, v)| v.decoded_max_px)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn touch(&mut self, key: &(PathBuf, i64, u32)) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.clone());
+        }
+    }
+
+    pub fn insert(
+        &mut self,
+        path: PathBuf,
+        modified_ms: i64,
+        tier_px: u32,
+        entry: CachedPreviewImage,
+    ) -> Option<Arc<RenderImage>> {
+        self.prefetching.remove(&(path.clone(), tier_px));
+        let key = (path, modified_ms, tier_px);
+        self.touch(&key);
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        let replaced = self.map.insert(key, entry).map(|old| old.image);
+        if replaced.is_some() {
+            return replaced;
+        }
+        while self.order.len() > Self::MAX_ENTRIES {
+            if let Some(old_key) = self.order.pop_front() {
+                if let Some(evicted) = self.map.remove(&old_key) {
+                    return Some(evicted.image);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
+        self.prefetching.clear();
+        self.order.clear();
+        self.map.drain().map(|(_, v)| v.image).collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,6 +597,7 @@ pub struct SharedServices {
     pub settings: AppSettings,
     pub drives: Vec<DriveInfo>,
     pub thumbs: BoundedThumbCache,
+    pub preview_cache: BoundedPreviewCache,
     pub dir_sizes: HashMap<PathBuf, u64>,
     pub dir_size_pending: HashSet<PathBuf>,
     pub media_pending: HashSet<PathBuf>,
@@ -532,6 +628,7 @@ impl SharedServices {
             settings,
             drives,
             thumbs: BoundedThumbCache::default(),
+            preview_cache: BoundedPreviewCache::default(),
             dir_sizes: HashMap::new(),
             dir_size_pending: HashSet::new(),
             media_pending: HashSet::new(),

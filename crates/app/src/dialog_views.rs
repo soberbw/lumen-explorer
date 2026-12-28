@@ -114,11 +114,13 @@ pub fn render_active_dialog(
             let vp_h: f32 = window.viewport_size().height.into();
             let scale_f = (win.services.settings.scale_pct as f32 / 100.0).max(0.5);
             let ql_h = ((vp_h / scale_f) * 0.66).clamp(400.0, 860.0);
+            let preview_hooks = win.preview_hooks("ql-img-box", cx);
             let preview_el = render_preview_body(
                 &win.preview,
                 pal,
                 true,
                 Some(ql_h),
+                Some(&preview_hooks),
                 Some(pdf_prev),
                 Some(pdf_next),
                 Some(open_ext),
@@ -138,7 +140,7 @@ pub fn render_active_dialog(
                             div()
                                 .text_size(scaled_px(12.0))
                                 .text_color(pal.text_subtle)
-                                .child("方向键 ← / → 切换 · 空格或 Esc 关闭"),
+                                .child("滚轮缩放 · 拖拽细节 · 双击还原 · ← / → 切换 · 空格或 Esc 关闭"),
                         )
                         .child(
                             div()

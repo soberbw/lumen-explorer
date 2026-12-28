@@ -37,8 +37,8 @@ use lumen_platform::shell::{
     show_native_context_menu, system_prefers_dark_mode,
 };
 use lumen_platform::thumbs::{
-    extract_shell_icon, load_cloud_cached_thumbnail, load_cloud_thumbnail, load_thumbnail,
-    read_media_metadata, read_media_metadata_safe,
+    extract_shell_icon, load_cloud_cached_thumbnail, load_cloud_thumbnail, load_preview_image,
+    load_thumbnail, read_media_metadata, read_media_metadata_safe,
 };
 use lumen_platform::transfer::{
     ConflictAction, TransferControl, TransferOp, build_transfer_plan, detect_conflicts,
@@ -58,11 +58,13 @@ use sha2::{Digest, Sha256};
 use crate::commands::CommandId;
 use crate::dialog_views::render_active_dialog;
 use crate::dialogs::{DialogInputs, DialogKind, compute_treemap_rects, recompute_batch_rename};
-use crate::preview::{PreviewContent, PreviewState, load_preview_sync, render_preview_body};
+use crate::preview::{
+    PreviewContent, PreviewImageHooks, PreviewState, load_preview_sync, render_preview_body,
+};
 use crate::settings::AppSettings;
 use crate::state::{
-    ActiveTransferJob, ColumnNode, PaneSide, PaneState, SharedServices, TabState,
-    build_archive_entries_for_dir, rgba_to_render_image,
+    ActiveTransferJob, BoundedPreviewCache, ColumnNode, PaneSide, PaneState, SharedServices,
+    TabState, build_archive_entries_for_dir, rgba_to_render_image,
 };
 
 fn favorite_place_icon(name: &str, path: &Path, pal: &ThemePalette) -> (UiIcon, gpui::Hsla) {
@@ -136,6 +138,8 @@ pub struct LumenWindow {
     bounds_armed_at: Instant,
     marquee: Option<MarqueeState>,
     splitter: Option<ActiveSplitter>,
+    preview_pan_drag: Option<(gpui::Point<gpui::Pixels>, (f32, f32))>,
+    last_vp_h: f32,
     columns_preview_offset: f32,
     item_mouse_down_consumed: bool,
     spring_hover: Option<(SpringTarget, u64)>,
@@ -610,6 +614,8 @@ impl LumenWindow {
             bounds_armed_at: Instant::now() + Duration::from_millis(1200),
             marquee: None,
             splitter: None,
+            preview_pan_drag: None,
+            last_vp_h: 900.0,
             columns_preview_offset: 0.0,
             item_mouse_down_consumed: false,
             spring_hover: None,
@@ -1455,6 +1461,10 @@ impl LumenWindow {
     }
 
     pub fn trigger_preview_load(&mut self, target: Option<Entry>, pdf_page: u32, cx: &mut Context<Self>) {
+        const BASE_PREVIEW_PX: u32 = 2048;
+
+        let same_path = self.preview.target.as_ref().map(|t| &t.path)
+            == target.as_ref().map(|t| &t.path);
         self.preview.cancel.store(true, Ordering::Relaxed);
         self.preview.generation += 1;
         let req_gen = self.preview.generation;
@@ -1462,6 +1472,13 @@ impl LumenWindow {
         self.preview.cancel = cancel.clone();
         self.preview.target = target.clone();
         self.preview.pdf_page = pdf_page;
+        if !same_path {
+            self.preview.img_zoom = 1.0;
+            self.preview.img_pan = (0.0, 0.0);
+            self.preview.detail_requested = false;
+            self.preview.loaded_max_px = 0;
+            self.preview_pan_drag = None;
+        }
 
         let Some(entry) = target else {
             self.preview.content = PreviewContent::Empty;
@@ -1469,9 +1486,53 @@ impl LumenWindow {
             return;
         };
 
-        self.preview.content = PreviewContent::Loading(entry.shown_name().to_owned());
+        if entry.category == FileCategory::Image && pdf_page == 0 {
+            if let Some(cached) = self.services.preview_cache.get_best(
+                &entry.path,
+                entry.modified_ms,
+                BASE_PREVIEW_PX,
+            ) {
+                self.preview.content = PreviewContent::Image {
+                    image: cached.image,
+                    width: cached.orig_width,
+                    height: cached.orig_height,
+                };
+                self.preview.loaded_max_px = cached.decoded_max_px;
+                cx.notify();
+                self.prefetch_preview_neighbors(cx);
+                return;
+            }
+            if let Some(any) = self
+                .services
+                .preview_cache
+                .get_any(&entry.path, entry.modified_ms)
+            {
+                self.preview.content = PreviewContent::Image {
+                    image: any.image,
+                    width: any.orig_width,
+                    height: any.orig_height,
+                };
+                self.preview.loaded_max_px = any.decoded_max_px;
+            } else if let Some(Some(ri)) = self.services.thumbs.get(&entry.path) {
+                let (w, h) = entry.media.map_or((0, 0), |m| (m.width, m.height));
+                self.preview.content = PreviewContent::Image {
+                    image: ri.clone(),
+                    width: w,
+                    height: h,
+                };
+                self.preview.loaded_max_px = 256;
+            } else {
+                self.preview.content = PreviewContent::Loading(entry.shown_name().to_owned());
+            }
+        } else {
+            self.preview.content = PreviewContent::Loading(entry.shown_name().to_owned());
+        }
+
         let dark = ThemePalette::current().dark;
-        let max_px = 1280;
+        let max_px = BASE_PREVIEW_PX;
+        let entry_path = entry.path.clone();
+        let entry_mtime = entry.modified_ms;
+        let is_img = entry.category == FileCategory::Image && pdf_page == 0;
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
@@ -1480,13 +1541,122 @@ impl LumenWindow {
                 .spawn(async move { load_preview_sync(&entry, pdf_page, dark, max_px, &cancel) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if is_img {
+                    if let PreviewContent::Image {
+                        ref image,
+                        width,
+                        height,
+                    } = content
+                    {
+                        if let Some(evicted) = this.services.preview_cache.insert(
+                            entry_path.clone(),
+                            entry_mtime,
+                            max_px,
+                            crate::state::CachedPreviewImage {
+                                image: image.clone(),
+                                orig_width: width,
+                                orig_height: height,
+                                decoded_max_px: max_px,
+                            },
+                        ) {
+                            cx.drop_image(evicted, None);
+                        }
+                    }
+                }
                 if this.preview.generation == req_gen {
                     this.preview.content = content;
+                    if is_img {
+                        this.preview.loaded_max_px = max_px;
+                    }
                     cx.notify();
+                    if is_img {
+                        this.prefetch_preview_neighbors(cx);
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    fn prefetch_preview_neighbors(&mut self, cx: &mut Context<Self>) {
+        const PREFETCH_PX: u32 = 2048;
+        let candidates: Vec<(PathBuf, i64)> = {
+            let entries = &self.active_pane().visible_entries;
+            if entries.is_empty() {
+                return;
+            }
+            let cur = self.active_pane().cursor_idx.unwrap_or(0).min(entries.len() - 1);
+            [
+                cur.checked_add(1).filter(|&i| i < entries.len()),
+                cur.checked_sub(1),
+                cur.checked_add(2).filter(|&i| i < entries.len()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|idx| entries.get(idx))
+            .filter(|e| !e.is_dir() && !e.is_cloud_placeholder() && e.category == FileCategory::Image)
+            .map(|e| (e.path.clone(), e.modified_ms))
+            .collect()
+        };
+
+        let mut scheduled = 0usize;
+        for (p, mtime) in candidates {
+            if scheduled >= 2 || self.services.preview_cache.prefetching.len() >= 4 {
+                break;
+            }
+            if self
+                .services
+                .preview_cache
+                .get_best(&p, mtime, PREFETCH_PX)
+                .is_some()
+                || self
+                    .services
+                    .preview_cache
+                    .prefetching
+                    .contains(&(p.clone(), PREFETCH_PX))
+            {
+                continue;
+            }
+            let p_key = p.clone();
+            self.services
+                .preview_cache
+                .prefetching
+                .insert((p.clone(), PREFETCH_PX));
+            scheduled += 1;
+            cx.spawn(async move |weak, cx| {
+                let bmp = cx
+                    .background_executor()
+                    .spawn(async move { load_preview_image(&p, PREFETCH_PX) })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    let Some(bmp) = bmp else {
+                        this.services
+                            .preview_cache
+                            .prefetching
+                            .remove(&(p_key, PREFETCH_PX));
+                        return;
+                    };
+                    if let Some(cached) =
+                        BoundedPreviewCache::from_preview_bitmap(&bmp, PREFETCH_PX)
+                    {
+                        if let Some(evicted) = this.services.preview_cache.insert(
+                            p_key,
+                            mtime,
+                            PREFETCH_PX,
+                            cached,
+                        ) {
+                            cx.drop_image(evicted, None);
+                        }
+                    } else {
+                        this.services
+                            .preview_cache
+                            .prefetching
+                            .remove(&(p_key, PREFETCH_PX));
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn step_quick_look(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -3286,6 +3456,10 @@ impl LumenWindow {
                 for ri in evicted {
                     cx.drop_image(ri, None);
                 }
+                let evicted_pv = self.services.preview_cache.clear();
+                for ri in evicted_pv {
+                    cx.drop_image(ri, None);
+                }
                 let idx = self.active_tab;
                 let side = self.active_tab_ref().active_side;
                 self.reload_pane(idx, side, cx);
@@ -3707,6 +3881,18 @@ impl LumenWindow {
                     self.step_quick_look(1, cx);
                     return;
                 }
+                "=" | "+" => {
+                    self.zoom_preview_step(1.25, cx);
+                    return;
+                }
+                "-" => {
+                    self.zoom_preview_step(1.0 / 1.25, cx);
+                    return;
+                }
+                "0" => {
+                    self.reset_preview_zoom(cx);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -3940,6 +4126,8 @@ impl LumenWindow {
                     if let Some(entry) = self.active_pane().focused_entry().cloned() {
                         if entry.is_dir() && self.active_pane().expanded_dirs.contains(&entry.path) {
                             self.toggle_detail_dir_expand(side, entry.path, cx);
+                        } else if !entry.is_dir() {
+                            self.move_list_cursor(-1, mods.shift, cx);
                         }
                     }
                 } else {
@@ -3955,11 +4143,22 @@ impl LumenWindow {
                     if let Some(entry) = self.active_pane().focused_entry().cloned() {
                         if entry.is_dir() && !self.active_pane().expanded_dirs.contains(&entry.path) {
                             self.toggle_detail_dir_expand(side, entry.path, cx);
+                        } else if !entry.is_dir() {
+                            self.move_list_cursor(1, mods.shift, cx);
                         }
                     }
                 } else {
                     self.move_list_cursor(1, mods.shift, cx);
                 }
+            }
+            "=" | "+" if self.active_pane().view_mode == ViewMode::Gallery => {
+                self.zoom_preview_step(1.25, cx);
+            }
+            "-" if self.active_pane().view_mode == ViewMode::Gallery => {
+                self.zoom_preview_step(1.0 / 1.25, cx);
+            }
+            "0" if self.active_pane().view_mode == ViewMode::Gallery => {
+                self.reset_preview_zoom(cx);
             }
             "home" => self.jump_list_cursor(0, mods.shift, cx),
             "end" => {
@@ -4209,6 +4408,203 @@ impl LumenWindow {
             }) as Box<dyn Fn(&Path, &mut Window, &mut gpui::App)>
         };
         (pdf_prev, pdf_next, open_ext)
+    }
+
+    pub fn preview_hooks(&self, box_id: &'static str, cx: &Context<Self>) -> PreviewImageHooks {
+        let ent1 = cx.entity().clone();
+        let ent2 = cx.entity().clone();
+        let ent3 = cx.entity().clone();
+        PreviewImageHooks {
+            box_id,
+            on_zoom: std::rc::Rc::new(move |lines, pos, _w, cx| {
+                ent1.update(cx, |this, cx| this.zoom_preview_at(lines, pos, cx));
+            }),
+            on_pan_start: std::rc::Rc::new(move |pos, click_count, _w, cx| {
+                ent2.update(cx, |this, cx| this.start_preview_pan(pos, click_count, cx));
+            }),
+            on_reset: std::rc::Rc::new(move |_w, cx| {
+                ent3.update(cx, |this, cx| this.reset_preview_zoom(cx));
+            }),
+        }
+    }
+
+    fn clamp_preview_pan(&self, zoom: f32, pan: (f32, f32)) -> (f32, f32) {
+        if zoom <= 1.01 {
+            return (0.0, 0.0);
+        }
+        let sf = (self.services.settings.scale_pct as f32 / 100.0).max(0.5);
+        let (box_w, box_h) = self
+            .preview
+            .viewport_bounds
+            .get()
+            .map(|b| (f32::from(b.size.width) / sf, f32::from(b.size.height) / sf))
+            .unwrap_or((800.0, 560.0));
+        let max_x = box_w * (zoom - 1.0) * 0.5 + 48.0;
+        let max_y = box_h * (zoom - 1.0) * 0.5 + 48.0;
+        (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
+    }
+
+    pub fn zoom_preview_step(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let center = self
+            .preview
+            .viewport_bounds
+            .get()
+            .map(|b| gpui::point(b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.5))
+            .unwrap_or_default();
+        self.apply_preview_zoom_factor(factor, center, cx);
+    }
+
+    pub fn zoom_preview_at(
+        &mut self,
+        delta_lines: f32,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped_lines = delta_lines.clamp(-4.0, 4.0);
+        let factor = 1.18_f32.powf(clamped_lines);
+        self.apply_preview_zoom_factor(factor, pos, cx);
+    }
+
+    fn apply_preview_zoom_factor(
+        &mut self,
+        factor: f32,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.preview.content, PreviewContent::Image { .. }) {
+            return;
+        }
+        let old_zoom = self.preview.img_zoom.clamp(1.0, 12.0);
+        let new_zoom = (old_zoom * factor).clamp(1.0, 12.0);
+        if new_zoom <= 1.02 {
+            self.preview.img_zoom = 1.0;
+            self.preview.img_pan = (0.0, 0.0);
+            self.preview_pan_drag = None;
+            cx.notify();
+            return;
+        }
+
+        let sf = (self.services.settings.scale_pct as f32 / 100.0).max(0.5);
+        let (cursor_dx, cursor_dy) = if let Some(b) = self.preview.viewport_bounds.get() {
+            let cx_win = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
+            let cy_win = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+            (
+                (f32::from(pos.x) - cx_win) / sf,
+                (f32::from(pos.y) - cy_win) / sf,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let ratio = new_zoom / old_zoom;
+        let (old_px, old_py) = self.preview.img_pan;
+        let raw_pan = (
+            cursor_dx - (cursor_dx - old_px) * ratio,
+            cursor_dy - (cursor_dy - old_py) * ratio,
+        );
+        self.preview.img_zoom = new_zoom;
+        self.preview.img_pan = self.clamp_preview_pan(new_zoom, raw_pan);
+        self.maybe_upgrade_preview_detail(cx);
+        cx.notify();
+    }
+
+    fn maybe_upgrade_preview_detail(&mut self, cx: &mut Context<Self>) {
+        const DETAIL_PREVIEW_PX: u32 = 4096;
+        if self.preview.img_zoom <= 1.35 || self.preview.detail_requested {
+            return;
+        }
+        let Some(ref target) = self.preview.target else {
+            return;
+        };
+        if target.category != FileCategory::Image || target.is_cloud_placeholder() {
+            return;
+        }
+        let (orig_w, orig_h) = match self.preview.content {
+            PreviewContent::Image { width, height, .. } => (width, height),
+            _ => return,
+        };
+        if orig_w.max(orig_h) <= self.preview.loaded_max_px.max(2048)
+            || self.preview.loaded_max_px >= DETAIL_PREVIEW_PX
+        {
+            return;
+        }
+        self.preview.detail_requested = true;
+
+        if let Some(cached) = self.services.preview_cache.get_best(
+            &target.path,
+            target.modified_ms,
+            DETAIL_PREVIEW_PX,
+        ) {
+            self.preview.content = PreviewContent::Image {
+                image: cached.image,
+                width: cached.orig_width,
+                height: cached.orig_height,
+            };
+            self.preview.loaded_max_px = cached.decoded_max_px;
+            cx.notify();
+            return;
+        }
+
+        let p = target.path.clone();
+        let p_key = p.clone();
+        let mtime = target.modified_ms;
+        let req_gen = self.preview.generation;
+        cx.spawn(async move |weak, cx| {
+            let bmp = cx
+                .background_executor()
+                .spawn(async move { load_preview_image(&p, DETAIL_PREVIEW_PX) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let Some(bmp) = bmp else { return };
+                let Some(cached) = BoundedPreviewCache::from_preview_bitmap(&bmp, DETAIL_PREVIEW_PX) else {
+                    return;
+                };
+                if this.preview.generation == req_gen {
+                    this.preview.content = PreviewContent::Image {
+                        image: cached.image.clone(),
+                        width: cached.orig_width,
+                        height: cached.orig_height,
+                    };
+                    this.preview.loaded_max_px = DETAIL_PREVIEW_PX;
+                    cx.notify();
+                }
+                if let Some(evicted) = this.services.preview_cache.insert(
+                    p_key,
+                    mtime,
+                    DETAIL_PREVIEW_PX,
+                    cached,
+                ) {
+                    cx.drop_image(evicted, None);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_preview_pan(
+        &mut self,
+        pos: gpui::Point<gpui::Pixels>,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if click_count >= 2 {
+            if self.preview.img_zoom > 1.05 {
+                self.reset_preview_zoom(cx);
+            } else {
+                self.apply_preview_zoom_factor(2.5, pos, cx);
+            }
+            return;
+        }
+        if self.preview.img_zoom > 1.01 {
+            self.preview_pan_drag = Some((pos, self.preview.img_pan));
+        }
+    }
+
+    pub fn reset_preview_zoom(&mut self, cx: &mut Context<Self>) {
+        self.preview.img_zoom = 1.0;
+        self.preview.img_pan = (0.0, 0.0);
+        self.preview_pan_drag = None;
+        cx.notify();
     }
 
     fn render_toolbar(&mut self, pal: &ThemePalette, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -6297,12 +6693,17 @@ impl LumenWindow {
                 .and_then(|e| self.services.thumbs.get(&e.path))
                 .and_then(|o| o.as_ref())
                 .is_some();
+        let scale_f = (self.services.settings.scale_pct as f32 / 100.0).max(0.5);
+        let gal_h = ((self.last_vp_h / scale_f) - 290.0).clamp(340.0, 820.0);
+        let gal_is_image = hero_matches && matches!(self.preview.content, PreviewContent::Image { .. });
+        let gal_hooks = self.preview_hooks("gal-img-box", cx);
         let preview_stage = if hero_matches && !hero_loading_with_thumb {
             render_preview_body(
                 &self.preview,
                 pal,
                 true,
-                Some(580.0),
+                Some(gal_h),
+                Some(&gal_hooks),
                 Some(pdf_prev),
                 Some(pdf_next),
                 Some(open_ext),
@@ -6319,7 +6720,7 @@ impl LumenWindow {
                 .child(if let Some(ri) = thumb {
                     img(gpui::ImageSource::Render(ri))
                         .w_full()
-                        .h(scaled_px(560.0))
+                        .h(scaled_px((gal_h - 24.0).max(280.0)))
                         .object_fit(ObjectFit::Contain)
                         .rounded(scaled_px(8.0))
                         .into_any_element()
@@ -6342,7 +6743,7 @@ impl LumenWindow {
                         div()
                             .text_size(scaled_px(12.0))
                             .text_color(pal.text_muted)
-                            .child("按方向键切换，按空格全屏快览"),
+                            .child("滚轮放大细节 · 按 ← / → 切换 · 按空格全屏快览"),
                     )
                 })
                 .into_any_element()
@@ -6362,12 +6763,12 @@ impl LumenWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .p(scaled_px(18.0))
+                    .when_else(gal_is_image, |d| d.overflow_hidden(), |d| d.overflow_y_scroll())
+                    .p(scaled_px(14.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(div().w_full().max_w(scaled_px(920.0)).child(preview_stage)),
+                    .child(div().w_full().max_w(scaled_px(1240.0)).child(preview_stage)),
             )
             .child(
                 div()
@@ -7539,6 +7940,7 @@ impl gpui::Render for LumenWindow {
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
+        self.last_vp_h = vp_h;
         let wb = window.bounds().size;
         let win_w: f32 = f32::from(wb.width).max(760.0);
         let win_h: f32 = f32::from(wb.height).max(500.0);
@@ -7623,6 +8025,7 @@ impl gpui::Render for LumenWindow {
 
         let preview_panel = if show_side_preview || show_gallery_shelf_only {
             let (pdf_prev, pdf_next, open_ext) = self.preview_callbacks(cx);
+            let side_hooks = self.preview_hooks("side-img-box", cx);
 
             let shelf_items = self.services.shelf.clone();
             let cur_dir = self.active_pane().location.as_path().cloned();
@@ -7900,6 +8303,7 @@ impl gpui::Render for LumenWindow {
                                     &pal,
                                     false,
                                     Some(media_h_hint),
+                                    Some(&side_hooks),
                                     Some(pdf_prev),
                                     Some(pdf_next),
                                     Some(open_ext),
@@ -8010,6 +8414,18 @@ impl gpui::Render for LumenWindow {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if let Some((start_pos, start_pan)) = this.preview_pan_drag {
+                    let sf = (this.services.settings.scale_pct as f32 / 100.0).max(0.5);
+                    let dx = (f32::from(ev.position.x) - f32::from(start_pos.x)) / sf;
+                    let dy = (f32::from(ev.position.y) - f32::from(start_pos.y)) / sf;
+                    let clamped = this.clamp_preview_pan(
+                        this.preview.img_zoom,
+                        (start_pan.0 + dx, start_pan.1 + dy),
+                    );
+                    this.preview.img_pan = clamped;
+                    cx.notify();
+                    return;
+                }
                 if let Some(sp) = this.splitter {
                     let sf = (this.services.settings.scale_pct as f32 / 100.0).max(0.5);
                     let dx = (f32::from(ev.position.x) - sp.start_x) / sf;
@@ -8048,6 +8464,7 @@ impl gpui::Render for LumenWindow {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.preview_pan_drag = None;
                 this.clear_spring_open();
                 if this.splitter.take().is_some() {
                     let _ = this.services.settings.save();

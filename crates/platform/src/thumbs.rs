@@ -5,11 +5,21 @@ use lumen_core::MediaMeta;
 use windows::Data::Pdf::PdfDocument;
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{GENERIC_READ, PROPERTYKEY};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP,
 };
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICBitmapFlipRotator,
+    IWICBitmapScaler, IWICBitmapSource, IWICFormatConverter, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICBitmapTransformFlipHorizontal, WICBitmapTransformFlipVertical, WICBitmapTransformOptions,
+    WICBitmapTransformRotate0, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
+    WICBitmapTransformRotate90, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_FASTPROPERTIESONLY, IPropertyStore};
 use windows::Win32::UI::Shell::{
     IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
@@ -25,6 +35,15 @@ pub struct ThumbnailRgba {
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewBitmap {
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<Vec<u8>>,
 }
 
 /// Converts BGRA pixels (top-down) into RGBA (`gpui::RenderImage` expects BGRA on Windows or RGBA depending on API).
@@ -186,7 +205,191 @@ fn extract_shell_image_with_flags(
     }
 }
 
-/// Decodes image thumbnail directly (with fast scaling) or extracts Windows Shell thumbnail / icon.
+fn exif_orientation_to_wic(orientation: u16) -> (WICBitmapTransformOptions, bool) {
+    match orientation {
+        2 => (WICBitmapTransformFlipHorizontal, false),
+        3 => (WICBitmapTransformRotate180, false),
+        4 => (WICBitmapTransformFlipVertical, false),
+        5 => (
+            WICBitmapTransformOptions(
+                WICBitmapTransformRotate270.0 | WICBitmapTransformFlipHorizontal.0,
+            ),
+            true,
+        ),
+        6 => (WICBitmapTransformRotate90, true),
+        7 => (
+            WICBitmapTransformOptions(
+                WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+            ),
+            true,
+        ),
+        8 => (WICBitmapTransformRotate270, true),
+        _ => (WICBitmapTransformRotate0, false),
+    }
+}
+
+unsafe fn read_wic_orientation(frame: &windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode) -> u16 {
+    let Ok(reader) = (unsafe { frame.GetMetadataQueryReader() }) else {
+        return 1;
+    };
+    for query in ["/app1/ifd/{ushort=274}", "/ifd/{ushort=274}"] {
+        let wq = wide(query);
+        let mut pv = PROPVARIANT::default();
+        if unsafe { reader.GetMetadataByName(PCWSTR(wq.as_ptr()), &mut pv) }.is_ok() {
+            let vt = unsafe { pv.Anonymous.Anonymous.vt.0 };
+            let val = match vt {
+                18 => unsafe { pv.Anonymous.Anonymous.Anonymous.uiVal }, // VT_UI2
+                19 => unsafe { pv.Anonymous.Anonymous.Anonymous.ulVal as u16 }, // VT_UI4
+                2 => unsafe { pv.Anonymous.Anonymous.Anonymous.iVal.max(1) as u16 }, // VT_I2
+                _ => 1,
+            };
+            let _ = unsafe { windows::Win32::System::Com::StructuredStorage::PropVariantClear(&mut pv) };
+            if (1..=8).contains(&val) {
+                return val;
+            }
+        }
+    }
+    1
+}
+
+/// Fast SIMD native Windows Imaging Component (WIC) decoder returning premultiplied-ready 32bpp BGRA
+/// directly (no RGBA->BGRA swap loop), with EXIF orientation support and IDCT/Fant scaling.
+pub fn decode_image_wic_bgra(path: &Path, max_px: u32) -> Option<PreviewBitmap> {
+    ensure_com();
+    let wpath = wide(path);
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wpath.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut raw_w = 0u32;
+        let mut raw_h = 0u32;
+        frame.GetSize(&mut raw_w, &mut raw_h).ok()?;
+        if raw_w == 0 || raw_h == 0 {
+            return None;
+        }
+
+        let orient = read_wic_orientation(&frame);
+        let (transform_opt, swaps_axes) = exif_orientation_to_wic(orient);
+        let (orig_w, orig_h) = if swaps_axes {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
+
+        let target = max_px.max(32);
+        let max_side = raw_w.max(raw_h);
+        let mut source: IWICBitmapSource = windows_core::Interface::cast(&frame).ok()?;
+
+        if max_side > target {
+            let scale = target as f64 / max_side as f64;
+            let sw = ((raw_w as f64 * scale).round() as u32).max(1);
+            let sh = ((raw_h as f64 * scale).round() as u32).max(1);
+            let scaler: IWICBitmapScaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&source, sw, sh, WICBitmapInterpolationModeFant)
+                .ok()?;
+            source = windows_core::Interface::cast(&scaler).ok()?;
+        }
+
+        if transform_opt != WICBitmapTransformRotate0 {
+            let rotator: IWICBitmapFlipRotator = factory.CreateBitmapFlipRotator().ok()?;
+            rotator.Initialize(&source, transform_opt).ok()?;
+            source = windows_core::Interface::cast(&rotator).ok()?;
+        }
+
+        let mut out_w = 0u32;
+        let mut out_h = 0u32;
+        source.GetSize(&mut out_w, &mut out_h).ok()?;
+        if out_w == 0 || out_h == 0 {
+            return None;
+        }
+
+        let needs_conv = source
+            .GetPixelFormat()
+            .map(|fmt| fmt != GUID_WICPixelFormat32bppBGRA)
+            .unwrap_or(true);
+        if needs_conv {
+            let conv: IWICFormatConverter = factory.CreateFormatConverter().ok()?;
+            conv.Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+            source = windows_core::Interface::cast(&conv).ok()?;
+        }
+
+        let stride = out_w.checked_mul(4)?;
+        let len = (stride as usize).checked_mul(out_h as usize)?;
+        let mut bgra = vec![0u8; len];
+        source.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+
+        Some(PreviewBitmap {
+            orig_width: orig_w,
+            orig_height: orig_h,
+            width: out_w,
+            height: out_h,
+            bgra: Arc::new(bgra),
+        })
+    }
+}
+
+/// Fast-path preview image loader (WIC SIMD primary -> pure-Rust fallback -> Shell thumbnail).
+pub fn load_preview_image(path: &Path, max_px: u32) -> Option<PreviewBitmap> {
+    if let Some(bmp) = decode_image_wic_bgra(path, max_px) {
+        return Some(bmp);
+    }
+    if let Ok(reader) = image::ImageReader::open(path) {
+        if let Ok(guessed) = reader.with_guessed_format() {
+            if let Ok(img) = guessed.decode() {
+                let (orig_w, orig_h) = (img.width(), img.height());
+                let scaled = if orig_w.max(orig_h) > max_px {
+                    img.thumbnail(max_px, max_px).into_rgba8()
+                } else {
+                    img.into_rgba8()
+                };
+                let (w, h) = scaled.dimensions();
+                let mut bgra = scaled.into_raw();
+                for px in bgra.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+                return Some(PreviewBitmap {
+                    orig_width: orig_w,
+                    orig_height: orig_h,
+                    width: w,
+                    height: h,
+                    bgra: Arc::new(bgra),
+                });
+            }
+        }
+    }
+    let thumb = extract_shell_thumbnail(path, max_px as i32, true)
+        .or_else(|| extract_shell_thumbnail(path, max_px as i32, false))?;
+    let mut bgra = (*thumb.rgba).clone();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Some(PreviewBitmap {
+        orig_width: thumb.width,
+        orig_height: thumb.height,
+        width: thumb.width,
+        height: thumb.height,
+        bgra: Arc::new(bgra),
+    })
+}
+
+/// Decodes image thumbnail directly (WIC SIMD first, fast scaling) or extracts Windows Shell thumbnail / icon.
 pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
     let ext = path
         .extension()
@@ -204,8 +407,22 @@ pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
 
     if matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "ico"
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "heic" | "heif" | "avif"
     ) {
+        if let Some(bmp) = decode_image_wic_bgra(path, target_px) {
+            let mut rgba = match Arc::try_unwrap(bmp.bgra) {
+                Ok(v) => v,
+                Err(a) => (*a).clone(),
+            };
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            return Some(ThumbnailRgba {
+                width: bmp.width,
+                height: bmp.height,
+                rgba: Arc::new(rgba),
+            });
+        }
         if let Ok(meta) = std::fs::metadata(path) {
             if meta.len() <= 48 * 1024 * 1024 {
                 if let Ok(reader) = image::ImageReader::open(path) {
@@ -342,5 +559,31 @@ unsafe fn prop_u64(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<u64> {
         3 => Some(unsafe { val.Anonymous.Anonymous.Anonymous.lVal }.max(0) as u64), // VT_I4
         20 => Some(unsafe { val.Anonymous.Anonymous.Anonymous.hVal }.max(0) as u64), // VT_I8
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wic_decoder_scales_and_returns_bgra_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("sample.png");
+        let mut img = image::RgbaImage::new(400, 200);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([255, 20, 10, 255]); // R=255, G=20, B=10, A=255
+        }
+        img.save(&img_path).unwrap();
+
+        let bmp = decode_image_wic_bgra(&img_path, 200).expect("WIC decode should succeed");
+        assert_eq!((bmp.orig_width, bmp.orig_height), (400, 200));
+        assert_eq!((bmp.width, bmp.height), (200, 100));
+        assert_eq!(bmp.bgra.len(), 200 * 100 * 4);
+        // 32bppBGRA pixel layout: B, G, R, A
+        assert_eq!(bmp.bgra[0], 10);
+        assert_eq!(bmp.bgra[1], 20);
+        assert_eq!(bmp.bgra[2], 255);
+        assert_eq!(bmp.bgra[3], 255);
     }
 }

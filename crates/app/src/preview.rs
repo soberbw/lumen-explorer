@@ -1,9 +1,12 @@
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    App, IntoElement, ObjectFit, ParentElement, RenderImage, Styled, Window, div, img, prelude::*,
+    App, Bounds, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point, RenderImage,
+    ScrollDelta, Styled, Window, canvas, div, img, prelude::*, relative,
 };
 use lumen_core::format::{format_duration_ms, format_exact_bytes, format_size, format_timestamp_full_ms};
 use lumen_core::{Entry, FileCategory};
@@ -12,12 +15,12 @@ use lumen_formats::highlight::{HighlightedLine, highlight_code};
 use lumen_formats::text::read_text_preview;
 use lumen_platform::foldersize::compute_folder_size;
 use lumen_platform::thumbs::{
-    load_cloud_thumbnail_priority, load_thumbnail, read_media_metadata, read_media_metadata_safe,
-    render_pdf_page,
+    load_cloud_thumbnail_priority, load_preview_image, load_thumbnail, read_media_metadata,
+    read_media_metadata_safe, render_pdf_page,
 };
 use lumen_ui::theme::{FW_SEMIBOLD, MONO_FONT, ThemePalette, hex, scaled_px};
 
-use crate::state::rgba_to_render_image;
+use crate::state::{bgra_to_render_image, rgba_to_render_image};
 
 #[derive(Debug, Clone)]
 pub enum PreviewContent {
@@ -62,12 +65,25 @@ pub enum PreviewContent {
 }
 
 #[derive(Clone)]
+pub struct PreviewImageHooks {
+    pub box_id: &'static str,
+    pub on_zoom: Rc<dyn Fn(f32, Point<Pixels>, &mut Window, &mut App) + 'static>,
+    pub on_pan_start: Rc<dyn Fn(Point<Pixels>, usize, &mut Window, &mut App) + 'static>,
+    pub on_reset: Rc<dyn Fn(&mut Window, &mut App) + 'static>,
+}
+
+#[derive(Clone)]
 pub struct PreviewState {
     pub target: Option<Entry>,
     pub generation: u64,
     pub cancel: Arc<AtomicBool>,
     pub content: PreviewContent,
     pub pdf_page: u32,
+    pub img_zoom: f32,
+    pub img_pan: (f32, f32),
+    pub detail_requested: bool,
+    pub loaded_max_px: u32,
+    pub viewport_bounds: Arc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl Default for PreviewState {
@@ -78,6 +94,11 @@ impl Default for PreviewState {
             cancel: Arc::new(AtomicBool::new(false)),
             content: PreviewContent::Empty,
             pdf_page: 0,
+            img_zoom: 1.0,
+            img_pan: (0.0, 0.0),
+            detail_requested: false,
+            loaded_max_px: 0,
+            viewport_bounds: Arc::new(Cell::new(None)),
         }
     }
 }
@@ -159,18 +180,15 @@ pub fn load_preview_sync(
             if cancel.load(Ordering::Relaxed) {
                 return PreviewContent::Empty;
             }
-            let meta = read_media_metadata(&entry.path);
-            let thumb = load_thumbnail(&entry.path, max_img_px);
-            if let Some(t) = thumb {
-                let (w, h) = (
-                    meta.map_or(t.width, |m| if m.width > 0 { m.width } else { t.width }),
-                    meta.map_or(t.height, |m| if m.height > 0 { m.height } else { t.height }),
-                );
-                if let Some(ri) = rgba_to_render_image(&t) {
+            if let Some(bmp) = load_preview_image(&entry.path, max_img_px) {
+                if cancel.load(Ordering::Relaxed) {
+                    return PreviewContent::Empty;
+                }
+                if let Some(ri) = bgra_to_render_image(bmp.width, bmp.height, &bmp.bgra) {
                     return PreviewContent::Image {
                         image: ri,
-                        width: w,
-                        height: h,
+                        width: bmp.orig_width,
+                        height: bmp.orig_height,
                     };
                 }
             }
@@ -244,26 +262,129 @@ fn preview_image_box(
     box_h: gpui::Pixels,
     pad: gpui::Pixels,
     framed_page: Option<&ThemePalette>,
+    zoom_ctx: Option<(&PreviewState, &PreviewImageHooks, &ThemePalette)>,
 ) -> gpui::AnyElement {
+    let Some((state, hooks, pal)) = zoom_ctx else {
+        return div()
+            .w_full()
+            .h(box_h)
+            .p(pad)
+            .rounded(scaled_px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .child(
+                img(gpui::ImageSource::Render(ri))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .when_some(framed_page, |el, pal| {
+                        el.rounded(scaled_px(4.0))
+                            .border_1()
+                            .border_color(pal.line)
+                    }),
+            )
+            .into_any_element();
+    };
+
+    let zoom = state.img_zoom.clamp(1.0, 12.0);
+    let (pan_x, pan_y) = if zoom > 1.01 { state.img_pan } else { (0.0, 0.0) };
+    let bounds_cell = state.viewport_bounds.clone();
+    let on_zoom = hooks.on_zoom.clone();
+    let on_pan_start = hooks.on_pan_start.clone();
+    let on_reset = hooks.on_reset.clone();
+    let reset_id: gpui::SharedString = format!("{}-reset", hooks.box_id).into();
+
     div()
+        .id(hooks.box_id)
+        .relative()
         .w_full()
         .h(box_h)
-        .p(pad)
+        .when(zoom <= 1.01, |d| d.p(pad))
         .rounded(scaled_px(8.0))
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
-        .overflow_hidden()
+        .when(zoom > 1.01, |d| d.cursor_grab())
+        .on_scroll(move |ev, window, cx| {
+            let lines_y = match ev.delta {
+                ScrollDelta::Lines(p) => p.y,
+                ScrollDelta::Pixels(p) => f32::from(p.y) / 28.0,
+            };
+            if lines_y.abs() > 0.001 {
+                on_zoom(lines_y, ev.position, window, cx);
+            }
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            on_pan_start(ev.position, ev.click_count, window, cx);
+            cx.stop_propagation();
+        })
         .child(
-            img(gpui::ImageSource::Render(ri))
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .when_some(framed_page, |el, pal| {
-                    el.rounded(scaled_px(4.0))
-                        .border_1()
-                        .border_color(pal.line)
-                }),
+            canvas(
+                move |bounds, _, _| {
+                    bounds_cell.set(Some(bounds));
+                },
+                |_, _, _, _| {},
+            )
+            .size_full()
+            .absolute()
+            .top_0()
+            .left_0(),
         )
+        .child(
+            div()
+                .relative()
+                .left(scaled_px(pan_x))
+                .top(scaled_px(pan_y))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(relative(zoom))
+                        .h(relative(zoom))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(gpui::ImageSource::Render(ri))
+                                .size_full()
+                                .object_fit(ObjectFit::Contain)
+                                .when_some(framed_page, |el, pal| {
+                                    el.rounded(scaled_px(4.0))
+                                        .border_1()
+                                        .border_color(pal.line)
+                                }),
+                        ),
+                ),
+        )
+        .when(zoom > 1.01, |d| {
+            let pct = (zoom * 100.0).round() as u32;
+            d.child(
+                div()
+                    .id(reset_id)
+                    .absolute()
+                    .top(scaled_px(8.0))
+                    .right(scaled_px(8.0))
+                    .px(scaled_px(8.0))
+                    .py(scaled_px(4.0))
+                    .rounded(scaled_px(999.0))
+                    .bg(pal.elevated)
+                    .border_1()
+                    .border_color(pal.line_strong)
+                    .text_size(scaled_px(11.0))
+                    .font_weight(FW_SEMIBOLD)
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| on_reset(window, cx))
+                    .child(format!("{pct}% · 还原")),
+            )
+        })
         .into_any_element()
 }
 
@@ -272,6 +393,7 @@ pub fn render_preview_body(
     pal: &ThemePalette,
     large: bool,
     max_media_h: Option<f32>,
+    img_hooks: Option<&PreviewImageHooks>,
     on_pdf_prev: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_pdf_next: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_open_external: Option<Box<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
@@ -310,7 +432,13 @@ pub fn render_preview_body(
             .flex()
             .flex_col()
             .gap(scaled_px(8.0))
-            .child(preview_image_box(image.clone(), media_max_h, scaled_px(4.0), None))
+            .child(preview_image_box(
+                image.clone(),
+                media_max_h,
+                scaled_px(4.0),
+                None,
+                img_hooks.map(|h| (state, h, pal)),
+            ))
             .when(!large, |d| {
                 d.child(
                     div()
@@ -343,7 +471,7 @@ pub fn render_preview_body(
                 .flex_col()
                 .gap(scaled_px(8.0))
                 .when_some(image.clone(), |d, ri| {
-                    d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), None))
+                    d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), None, None))
                 })
                 .when(!large && !meta_parts.is_empty(), |d| {
                     d.child(
@@ -376,7 +504,7 @@ pub fn render_preview_body(
             .flex_col()
             .gap(scaled_px(8.0))
             .when_some(image.clone(), |d, ri| {
-                d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), Some(pal)))
+                d.child(preview_image_box(ri, media_max_h, scaled_px(4.0), Some(pal), None))
             })
             .child(
                 div()
@@ -577,7 +705,7 @@ pub fn render_preview_body(
             .when_some(image.clone(), |d, ri| {
                 let box_h = if large { scaled_px(320.0) } else { scaled_px(160.0) };
                 let pad = if large { scaled_px(20.0) } else { scaled_px(14.0) };
-                d.child(preview_image_box(ri, box_h, pad, None))
+                d.child(preview_image_box(ri, box_h, pad, None, None))
             })
             .child(
                 div()
