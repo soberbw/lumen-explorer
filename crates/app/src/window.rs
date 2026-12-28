@@ -20,11 +20,12 @@ use lumen_core::workspace::{FavoriteItem, FolderViewPref, SavedTab, SavedWorkspa
 use lumen_core::{AspectFilter, ColorTag, Entry, FileCategory, SortDir, SortKey, ViewMode};
 use lumen_index::SearchQuery;
 use lumen_platform::clipboard::{copy_text_to_clipboard, read_files_from_clipboard, write_files_to_clipboard};
-use lumen_platform::drives::{DriveKind, eject_drive, list_drives};
+use lumen_platform::drives::{DriveKind, eject_drive, is_same_volume, list_drives};
 use lumen_platform::foldersize::{analyze_directory_space, compute_folder_size};
 use lumen_platform::listing::{entry_from_path, list_dir_batched};
 use lumen_platform::ole_drag::{
-    cursor_outside_window, is_external_drag_active, start_external_file_drag_deferred,
+    DragVisualInfo, cursor_outside_window, is_external_drag_active,
+    start_external_file_drag_deferred, take_finished_drag_moved_paths,
 };
 use lumen_platform::recycle::{
     delete_bin_item_permanently, delete_permanently, empty_recycle_bin, list_recycle_bin_items,
@@ -309,6 +310,17 @@ impl gpui::Render for DragBadge {
                         )
                     }),
             )
+    }
+}
+
+fn default_drop_op(sources: &[PathBuf], dest_dir: &Path) -> TransferOp {
+    if sources
+        .first()
+        .is_some_and(|src| is_same_volume(src, dest_dir))
+    {
+        TransferOp::Move
+    } else {
+        TransferOp::Copy
     }
 }
 
@@ -4295,7 +4307,11 @@ impl LumenWindow {
                                             this.clear_spring_open();
                                             if let Some(dest_dir) = t_drop.as_path().cloned() {
                                                 if !dp.paths.is_empty() && dp.paths.iter().any(|p| p.parent() != Some(dest_dir.as_path())) {
-                                                    this.begin_transfer(TransferOp::Copy, dp.paths.clone(), dest_dir, cx);
+                                                    let op = default_drop_op(&dp.paths, &dest_dir);
+                                                    if op == TransferOp::Move && dp.from_shelf {
+                                                        this.services.shelf.retain(|p| !dp.paths.contains(p));
+                                                    }
+                                                    this.begin_transfer(op, dp.paths.clone(), dest_dir, cx);
                                                 }
                                             }
                                         }))
@@ -5038,7 +5054,11 @@ impl LumenWindow {
                     let same_parent_only = !dp.from_shelf
                         && dp.paths.iter().all(|p| p.parent() == Some(dest_dir.as_path()));
                     if !same_parent_only && !dp.paths.is_empty() {
-                        this.begin_transfer(TransferOp::Copy, dp.paths.clone(), dest_dir, cx);
+                        let op = default_drop_op(&dp.paths, &dest_dir);
+                        if op == TransferOp::Move && dp.from_shelf {
+                            this.services.shelf.retain(|p| !dp.paths.contains(p));
+                        }
+                        this.begin_transfer(op, dp.paths.clone(), dest_dir, cx);
                     }
                 }
             }))
@@ -7502,6 +7522,18 @@ impl LumenWindow {
 
 impl gpui::Render for LumenWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let moved_out = take_finished_drag_moved_paths();
+        if !moved_out.is_empty() {
+            self.services.shelf.retain(|p| !moved_out.contains(p));
+            let tab_idx = self.active_tab;
+            let side = self.active_tab_ref().active_side;
+            cx.spawn(async move |weak, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.reload_pane(tab_idx, side, cx);
+                });
+            })
+            .detach();
+        }
         self.sync_dialog_jump_snapshot();
         let pal = ThemePalette::current();
         let vp = window.viewport_size();
@@ -7726,7 +7758,13 @@ impl gpui::Render for LumenWindow {
                                 let nm = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned());
                                 let p_rm = p.clone();
                                 let p_drag = p.clone();
-                                let is_dir = p_drag.is_dir();
+                                let is_dir = self
+                                    .active_pane()
+                                    .raw_entries
+                                    .iter()
+                                    .find(|e| e.path == p_drag)
+                                    .map(|e| e.is_dir())
+                                    .unwrap_or_else(|| p_drag.extension().is_none());
                                 let ext = lumen_core::entry::split_extension(&nm, is_dir);
                                 let sh_cat = lumen_core::entry::categorize_extension(ext, is_dir);
                                 let sh_thumb = self.services.thumbs.get(&p_drag).and_then(|o| o.clone());
@@ -7946,15 +7984,28 @@ impl gpui::Render for LumenWindow {
                 let hwnd = window_hwnd(window);
                 let outside_vp = pos.x < px(0.0) || pos.y < px(0.0) || pos.x >= vp.width || pos.y >= vp.height;
                 if outside_vp || cursor_outside_window(hwnd) {
-                    let paths: Vec<PathBuf> = ev
-                        .drag(cx)
-                        .paths
-                        .iter()
-                        .filter(|p| p.exists())
-                        .cloned()
-                        .collect();
+                    let dp = ev.drag(cx);
+                    let paths = dp.paths.clone();
                     if !paths.is_empty() {
-                        start_external_file_drag_deferred(hwnd, paths);
+                        let label = paths
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "已选项目".to_owned());
+                        let cached_bgra = dp.preview_thumb.as_ref().and_then(|ri| {
+                            let sz = ri.size(0);
+                            let raw = ri.as_bytes(0)?;
+                            Some((sz.width.0.max(0) as u32, sz.height.0.max(0) as u32, raw.to_vec()))
+                        });
+                        let visual = DragVisualInfo {
+                            label,
+                            is_dir: dp.primary_category == FileCategory::Folder,
+                            count: paths.len(),
+                            dark_mode: ThemePalette::current().dark,
+                            cached_bgra,
+                        };
+                        start_external_file_drag_deferred(hwnd, paths, visual);
                     }
                 }
             }))

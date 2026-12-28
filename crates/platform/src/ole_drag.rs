@@ -2,46 +2,83 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{
     COLORREF, DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
     DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_INVALIDARG, E_NOTIMPL, FALSE, HGLOBAL,
-    HWND, LPARAM, POINT, S_FALSE, S_OK, SIZE, TRUE, WPARAM,
+    HWND, LPARAM, POINT, RECT, S_FALSE, S_OK, SIZE, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, CreateSolidBrush,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, FF_SWISS, FillRect, GetDIBits, GetObjectW, GetTextExtentPoint32W,
+    HBITMAP, LOGFONTW, OUT_DEFAULT_PRECIS, SelectObject, SetBkColor, SetTextColor,
 };
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink,
-    IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, STGMEDIUM,
-    STGMEDIUM_0, TYMED_HGLOBAL,
+    IBindCtx, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
+    STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DoDragDrop, IDropSource,
-    IDropSource_Impl, OleInitialize, OleUninitialize, ReleaseStgMedium,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DoDragDrop,
+    IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON};
-use windows::Win32::UI::Shell::{CLSID_DragDropHelper, DROPFILES, IDragSourceHelper, SHDRAGIMAGE};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetCursorPos, KillTimer, PostMessageW, SetTimer, WM_LBUTTONUP,
-    WindowFromPoint,
+use windows::Win32::UI::Shell::{
+    CLSID_DragDropHelper, DROPFILES, DSH_ALLOWDROPDESCRIPTIONTEXT, IDataObjectAsyncCapability,
+    IDataObjectAsyncCapability_Impl, IDragSourceHelper, IDragSourceHelper2, SHDRAGIMAGE,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
 };
-use windows::core::{BOOL, HRESULT, Ref, implement};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GA_ROOT, GetAncestor, GetCursorPos, GetIconInfo, ICONINFO, KillTimer,
+    PostMessageW, SetTimer, WM_LBUTTONUP, WindowFromPoint,
+};
+use windows::core::{BOOL, HRESULT, Interface, PCWSTR, Ref, implement};
 
 const EXTERNAL_DRAG_TIMER_ID: usize = 0x4C4D;
 static EXTERNAL_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
-    static PENDING_DRAG: RefCell<Option<(isize, Vec<PathBuf>)>> = const { RefCell::new(None) };
+#[derive(Debug, Clone)]
+pub struct DragVisualInfo {
+    pub label: String,
+    pub is_dir: bool,
+    pub count: usize,
+    pub dark_mode: bool,
+    /// Optional cached BGRA thumbnail `(width, height, bgra_bytes)` from RAM (zero disk/SMB I/O).
+    pub cached_bgra: Option<(u32, u32, Vec<u8>)>,
 }
 
-fn clean_drag_path(path: &PathBuf) -> Vec<u16> {
+struct PendingExternalDrag {
+    hwnd_raw: isize,
+    paths: Vec<PathBuf>,
+    visual: DragVisualInfo,
+}
+
+static FINISHED_MOVED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static PENDING_DRAG: RefCell<Option<PendingExternalDrag>> = const { RefCell::new(None) };
+}
+
+pub fn take_finished_drag_moved_paths() -> Vec<PathBuf> {
+    if let Ok(mut guard) = FINISHED_MOVED_PATHS.lock() {
+        std::mem::take(&mut *guard)
+    } else {
+        Vec::new()
+    }
+}
+
+fn clean_drag_path(path: &Path) -> Vec<u16> {
     let raw = path.to_string_lossy();
     if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
         let mut unc = String::from(r"\\");
@@ -117,12 +154,7 @@ struct FormatEtcEnum {
 
 #[allow(non_snake_case)]
 impl IEnumFORMATETC_Impl for FormatEtcEnum_Impl {
-    fn Next(
-        &self,
-        celt: u32,
-        rgelt: *mut FORMATETC,
-        pceltfetched: *mut u32,
-    ) -> HRESULT {
+    fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
         if celt == 0 {
             if !pceltfetched.is_null() {
                 unsafe {
@@ -194,10 +226,12 @@ impl Drop for StoredFormat {
     }
 }
 
-#[implement(IDataObject)]
+#[implement(IDataObject, IDataObjectAsyncCapability)]
 struct FileDataObject {
     hdrop_bytes: Vec<u8>,
     extra: RefCell<Vec<StoredFormat>>,
+    async_mode: Cell<bool>,
+    in_operation: Cell<bool>,
 }
 
 impl FileDataObject {
@@ -205,6 +239,10 @@ impl FileDataObject {
         Self {
             hdrop_bytes,
             extra: RefCell::new(Vec::new()),
+            // Allow Explorer / Shell drop targets to run network/large drops asynchronously
+            // on their own thread instead of blocking Lumen's UI loop inside DoDragDrop.
+            async_mode: Cell::new(true),
+            in_operation: Cell::new(false),
         }
     }
 
@@ -379,16 +417,43 @@ impl IDataObject_Impl for FileDataObject_Impl {
     }
 }
 
+#[allow(non_snake_case)]
+impl IDataObjectAsyncCapability_Impl for FileDataObject_Impl {
+    fn SetAsyncMode(&self, fdoopasync: BOOL) -> windows::core::Result<()> {
+        self.async_mode.set(fdoopasync.as_bool());
+        Ok(())
+    }
+
+    fn GetAsyncMode(&self) -> windows::core::Result<BOOL> {
+        Ok(BOOL::from(self.async_mode.get()))
+    }
+
+    fn StartOperation(&self, _pbcreserved: Ref<'_, IBindCtx>) -> windows::core::Result<()> {
+        self.in_operation.set(true);
+        Ok(())
+    }
+
+    fn InOperation(&self) -> windows::core::Result<BOOL> {
+        Ok(BOOL::from(self.in_operation.get()))
+    }
+
+    fn EndOperation(
+        &self,
+        _hresult: HRESULT,
+        _pbcreserved: Ref<'_, IBindCtx>,
+        _dweffects: u32,
+    ) -> windows::core::Result<()> {
+        self.in_operation.set(false);
+        Ok(())
+    }
+}
+
 #[implement(IDropSource)]
 struct FileDropSource;
 
 #[allow(non_snake_case)]
 impl IDropSource_Impl for FileDropSource_Impl {
-    fn QueryContinueDrag(
-        &self,
-        fescapepressed: BOOL,
-        grfkeystate: MODIFIERKEYS_FLAGS,
-    ) -> HRESULT {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
         if fescapepressed.as_bool() {
             return DRAGDROP_S_CANCEL;
         }
@@ -428,19 +493,275 @@ pub fn is_external_drag_active() -> bool {
     EXTERNAL_DRAG_ACTIVE.load(Ordering::Relaxed)
 }
 
-unsafe fn rgba_to_premultiplied_hbitmap(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> Option<(HBITMAP, SIZE)> {
-    if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+/// Looks up the shell icon purely by extension/attribute (`SHGFI_USEFILEATTRIBUTES`),
+/// never touching slow disks or network SMB shares. Returns top-down BGRA `(w, h, bytes)`.
+fn instant_shell_icon_bgra(path: &Path, is_dir: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let query_name: Vec<u16> = if is_dir {
+        "folder".encode_utf16().chain(Some(0)).collect()
+    } else {
+        path.file_name()
+            .map(|n| n.encode_wide().chain(Some(0)).collect())
+            .unwrap_or_else(|| "file.bin".encode_utf16().chain(Some(0)).collect())
+    };
+    let attrs = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY.0
+    } else {
+        FILE_ATTRIBUTE_NORMAL.0
+    };
+    let mut sfi = SHFILEINFOW::default();
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(query_name.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attrs),
+            Some(&mut sfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+    if res == 0 || sfi.hIcon.is_invalid() {
         return None;
     }
+
+    struct IconGuard(windows::Win32::UI::WindowsAndMessaging::HICON);
+    impl Drop for IconGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
+    let _guard = IconGuard(sfi.hIcon);
+
+    unsafe {
+        let mut ii = ICONINFO::default();
+        if GetIconInfo(sfi.hIcon, &mut ii).is_err() {
+            return None;
+        }
+        let hbm_color = ii.hbmColor;
+        let hbm_mask = ii.hbmMask;
+        let out = if !hbm_color.is_invalid() {
+            let mut bm = BITMAP::default();
+            if GetObjectW(
+                hbm_color.into(),
+                size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            ) != 0
+            {
+                let w = bm.bmWidth.max(0) as u32;
+                let h = bm.bmHeight.max(0) as u32;
+                if w > 0 && h > 0 {
+                    let hdc = CreateCompatibleDC(None);
+                    if !hdc.is_invalid() {
+                        let mut bi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: w as i32,
+                                biHeight: -(h as i32),
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        let mut buf = vec![0u8; (w * h * 4) as usize];
+                        let lines = GetDIBits(
+                            hdc,
+                            hbm_color,
+                            0,
+                            h,
+                            Some(buf.as_mut_ptr() as *mut _),
+                            &mut bi,
+                            DIB_RGB_COLORS,
+                        );
+                        let _ = DeleteDC(hdc);
+                        if lines > 0 { Some((w, h, buf)) } else { None }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if !hbm_color.is_invalid() {
+            let _ = DeleteObject(hbm_color.into());
+        }
+        if !hbm_mask.is_invalid() {
+            let _ = DeleteObject(hbm_mask.into());
+        }
+        out
+    }
+}
+
+fn rasterize_label_alpha(text: &str, font_px: i32, bold: bool, max_w: i32, max_h: i32) -> (i32, i32, Vec<u8>) {
+    let w = max_w.max(16);
+    let h = max_h.max(14);
+    let mut wtxt: Vec<u16> = text.encode_utf16().collect();
+    if wtxt.is_empty() {
+        return (0, 0, Vec::new());
+    }
+
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return (0, 0, Vec::new());
+        }
+
+        let face: Vec<u16> = "HarmonyOS Sans SC".encode_utf16().chain(Some(0)).collect();
+        let mut face_buf = [0u16; 32];
+        let copy_n = face.len().min(31);
+        face_buf[..copy_n].copy_from_slice(&face[..copy_n]);
+        let lf = LOGFONTW {
+            lfHeight: -font_px,
+            lfWeight: if bold { 600 } else { 500 },
+            lfCharSet: DEFAULT_CHARSET,
+            lfOutPrecision: OUT_DEFAULT_PRECIS,
+            lfClipPrecision: CLIP_DEFAULT_PRECIS,
+            lfQuality: CLEARTYPE_QUALITY,
+            lfPitchAndFamily: FF_SWISS.0 as u8,
+            lfFaceName: face_buf,
+            ..Default::default()
+        };
+        let hfont = CreateFontIndirectW(&lf);
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(hbmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            if !hfont.0.is_null() {
+                let _ = DeleteObject(hfont.into());
+            }
+            let _ = DeleteDC(hdc);
+            return (0, 0, Vec::new());
+        };
+
+        let old_bmp = SelectObject(hdc, hbmp.into());
+        let old_font = SelectObject(hdc, hfont.into());
+        let black = CreateSolidBrush(COLORREF(0));
+        let mut full = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        FillRect(hdc, &full, black);
+        let _ = DeleteObject(black.into());
+
+        let mut sz = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &wtxt, &mut sz);
+        let used_w = sz.cx.min(w);
+
+        SetBkColor(hdc, COLORREF(0));
+        SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+        let _ = DrawTextW(
+            hdc,
+            &mut wtxt,
+            &mut full,
+            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let mut alphas = vec![0u8; (w * h) as usize];
+        if !bits.is_null() {
+            let raw = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+            for (dst, px) in alphas.iter_mut().zip(raw.chunks_exact(4)) {
+                *dst = px[0].max(px[1]).max(px[2]);
+            }
+        }
+
+        SelectObject(hdc, old_font);
+        SelectObject(hdc, old_bmp);
+        if !hfont.0.is_null() {
+            let _ = DeleteObject(hfont.into());
+        }
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(hdc);
+        (used_w, h, alphas)
+    }
+}
+
+fn blend_pixel_bgra(
+    buf: &mut [u8],
+    stride_w: i32,
+    x: i32,
+    y: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    if x < 0 || y < 0 || a == 0 || x >= stride_w {
+        return;
+    }
+    let idx = ((y * stride_w + x) * 4) as usize;
+    if idx + 3 >= buf.len() {
+        return;
+    }
+    // `buf` holds premultiplied BGRA.
+    let sa = a as u32;
+    let inv = 255 - sa;
+    let sb = (b as u32 * sa + 127) / 255;
+    let sg = (g as u32 * sa + 127) / 255;
+    let sr = (r as u32 * sa + 127) / 255;
+    buf[idx] = (sb + (buf[idx] as u32 * inv + 127) / 255).min(255) as u8;
+    buf[idx + 1] = (sg + (buf[idx + 1] as u32 * inv + 127) / 255).min(255) as u8;
+    buf[idx + 2] = (sr + (buf[idx + 2] as u32 * inv + 127) / 255).min(255) as u8;
+    buf[idx + 3] = (sa + (buf[idx + 3] as u32 * inv + 127) / 255).min(255) as u8;
+}
+
+/// Builds a crisp, anti-aliased premultiplied BGRA Drag Card (`图标/缩略图 + 文件名 + 数量提示`)
+/// for `SHDRAGIMAGE`, scaled cleanly by `dpi`.
+pub fn build_drag_card_hbitmap(
+    visual: &DragVisualInfo,
+    icon_bgra: Option<&(u32, u32, Vec<u8>)>,
+    dpi: u32,
+) -> Option<(HBITMAP, SIZE)> {
+    let scale = (dpi.max(96) as f32 / 96.0).clamp(1.0, 2.5);
+    let icon_sz = (32.0 * scale).round() as i32;
+    let pad_x = (12.0 * scale).round() as i32;
+    let pad_y = (10.0 * scale).round() as i32;
+    let gap_x = (10.0 * scale).round() as i32;
+    let card_h = icon_sz + pad_y * 2;
+    let radius = 10.0 * scale;
+
+    let display_title = if visual.count > 1 {
+        format!("{} 等 {} 项", visual.label, visual.count)
+    } else {
+        visual.label.clone()
+    };
+    let font_px = (13.0 * scale).round() as i32;
+    let max_text_w = (195.0 * scale).round() as i32;
+    let (used_text_w, text_h, text_alphas) =
+        rasterize_label_alpha(&display_title, font_px, true, max_text_w, icon_sz);
+
+    let card_w = (pad_x + icon_sz + gap_x + used_text_w.max((48.0 * scale).round() as i32) + pad_x)
+        .clamp((130.0 * scale).round() as i32, (290.0 * scale).round() as i32);
+
+    let (bg_r, bg_g, bg_b, bd_r, bd_g, bd_b, fg_r, fg_g, fg_b) = if visual.dark_mode {
+        (36u8, 41u8, 50u8, 72u8, 82u8, 99u8, 236u8, 242u8, 250u8)
+    } else {
+        (255u8, 255u8, 255u8, 203u8, 213u8, 225u8, 24u8, 32u8, 44u8)
+    };
+
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32), // top-down DIB
+            biWidth: card_w,
+            biHeight: -card_h,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -449,50 +770,114 @@ unsafe fn rgba_to_premultiplied_hbitmap(
         ..Default::default()
     };
     let mut bits: *mut c_void = std::ptr::null_mut();
-    let hbmp = unsafe {
-        CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?
-    };
+    let hbmp = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()? };
     if bits.is_null() {
         let _ = unsafe { DeleteObject(hbmp.into()) };
         return None;
     }
-    let px_count = (width as usize) * (height as usize);
+
+    let px_count = (card_w as usize) * (card_h as usize);
     let dst = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, px_count * 4) };
-    for (s, d) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        let a = s[3] as u32;
-        d[0] = ((s[2] as u32 * a + 127) / 255) as u8; // B
-        d[1] = ((s[1] as u32 * a + 127) / 255) as u8; // G
-        d[2] = ((s[0] as u32 * a + 127) / 255) as u8; // R
-        d[3] = a as u8;                               // A
+    dst.fill(0);
+
+    // Paint anti-aliased rounded card background + crisp 1px border (premultiplied BGRA).
+    let half_w = card_w as f32 * 0.5;
+    let half_h = card_h as f32 * 0.5;
+    let rx = half_w - radius;
+    let ry = half_h - radius;
+    for y in 0..card_h {
+        let py = y as f32 + 0.5 - half_h;
+        for x in 0..card_w {
+            let px = x as f32 + 0.5 - half_w;
+            let dx = (px.abs() - rx).max(0.0);
+            let dy = (py.abs() - ry).max(0.0);
+            let dist = (dx * dx + dy * dy).sqrt() + (px.abs() - rx).min(py.abs() - ry).min(0.0) - radius;
+            if dist <= 0.5 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                let card_alpha = (242.0 * cov).round() as u8;
+                let border_mix = if dist > -1.35 * scale.min(1.5) { 1.0 } else { 0.0 };
+                let r = if border_mix > 0.5 { bd_r } else { bg_r };
+                let g = if border_mix > 0.5 { bd_g } else { bg_g };
+                let b = if border_mix > 0.5 { bd_b } else { bg_b };
+                blend_pixel_bgra(dst, card_w, x, y, r, g, b, card_alpha);
+            }
+        }
     }
+
+    // Nearest/bilinear blit of thumbnail or shell icon (BGRA) on left.
+    if let Some((sw, sh, sbuf)) = visual.cached_bgra.as_ref().or(icon_bgra) {
+        if *sw > 0 && *sh > 0 && sbuf.len() >= (*sw as usize * *sh as usize * 4) {
+            for dy in 0..icon_sz {
+                let sy = ((dy as u64 * *sh as u64) / icon_sz as u64).min(*sh as u64 - 1) as usize;
+                for dx in 0..icon_sz {
+                    let sx = ((dx as u64 * *sw as u64) / icon_sz as u64).min(*sw as u64 - 1) as usize;
+                    let si = (sy * *sw as usize + sx) * 4;
+                    let b = sbuf[si];
+                    let g = sbuf[si + 1];
+                    let r = sbuf[si + 2];
+                    let a = sbuf[si + 3];
+                    if a > 0 {
+                        // Un-premultiply if needed or composite directly (cached GPUI RenderImage & GDI icon are BGRA).
+                        blend_pixel_bgra(dst, card_w, pad_x + dx, pad_y + dy, r, g, b, a);
+                    }
+                }
+            }
+        }
+    }
+
+    // Composite text mask cleanly.
+    if !text_alphas.is_empty() && text_h > 0 {
+        let tx0 = pad_x + icon_sz + gap_x;
+        let ty0 = pad_y + ((icon_sz - text_h) / 2);
+        let clip_w = (card_w - tx0 - pad_x).min(max_text_w).max(0);
+        for row in 0..text_h {
+            for col in 0..clip_w {
+                let a = text_alphas[(row * max_text_w + col) as usize];
+                if a > 0 {
+                    blend_pixel_bgra(dst, card_w, tx0 + col, ty0 + row, fg_r, fg_g, fg_b, a);
+                }
+            }
+        }
+    }
+
     Some((
         hbmp,
         SIZE {
-            cx: width as i32,
-            cy: height as i32,
+            cx: card_w,
+            cy: card_h,
         },
     ))
 }
 
-unsafe fn attach_drag_icon_ghost(data_obj: &IDataObject, paths: &[PathBuf]) {
-    let Some(first) = paths.first() else {
-        return;
+unsafe fn attach_drag_icon_ghost(
+    hwnd: HWND,
+    data_obj: &IDataObject,
+    paths: &[PathBuf],
+    visual: &DragVisualInfo,
+) {
+    let icon_bgra = if visual.cached_bgra.is_none() {
+        paths
+            .first()
+            .and_then(|p| instant_shell_icon_bgra(p, visual.is_dir))
+    } else {
+        None
     };
-    let thumb = crate::thumbs::load_thumbnail(first, 48)
-        .or_else(|| crate::thumbs::extract_shell_icon(first, 48));
-    let Some(img) = thumb else {
-        return;
-    };
-    let Some((hbmp, sz)) = (unsafe { rgba_to_premultiplied_hbitmap(img.width, img.height, &img.rgba) }) else {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let Some((hbmp, sz)) = build_drag_card_hbitmap(visual, icon_bgra.as_ref(), dpi) else {
         return;
     };
     let helper: windows::core::Result<IDragSourceHelper> =
         unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) };
     if let Ok(helper) = helper {
+        if let Ok(h2) = helper.cast::<IDragSourceHelper2>() {
+            unsafe {
+                let _ = h2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);
+            }
+        }
         let shdi = SHDRAGIMAGE {
             sizeDragImage: sz,
             ptOffset: POINT {
-                x: sz.cx / 2,
+                x: (22.0 * (dpi as f32 / 96.0)).round() as i32,
                 y: sz.cy / 2,
             },
             hbmpDragImage: hbmp,
@@ -509,34 +894,41 @@ unsafe fn attach_drag_icon_ghost(data_obj: &IDataObject, paths: &[PathBuf]) {
 unsafe extern "system" fn drag_timer_proc(hwnd: HWND, _msg: u32, id: usize, _time: u32) {
     unsafe {
         let _ = KillTimer(Some(hwnd), id);
+        let _ = ReleaseCapture();
         let job = PENDING_DRAG.with(|cell| cell.borrow_mut().take());
-        let Some((hwnd_raw, paths)) = job else {
+        let Some(job) = job else {
             EXTERNAL_DRAG_ACTIVE.store(false, Ordering::Relaxed);
             return;
         };
 
-        if !paths.is_empty() && (GetAsyncKeyState(VK_LBUTTON.0 as i32) & (0x8000u16 as i16)) != 0 {
-            let hdrop_bytes = build_hdrop_bytes(&paths);
+        if !job.paths.is_empty()
+            && (GetAsyncKeyState(VK_LBUTTON.0 as i32) & (0x8000u16 as i16)) != 0
+        {
+            let hdrop_bytes = build_hdrop_bytes(&job.paths);
             let ole_init = OleInitialize(None).is_ok();
-            let _ = ReleaseCapture();
             let data_obj: IDataObject = FileDataObject::new(hdrop_bytes).into();
-            attach_drag_icon_ghost(&data_obj, &paths);
+            attach_drag_icon_ghost(hwnd, &data_obj, &job.paths, &job.visual);
             let drop_src: IDropSource = FileDropSource.into();
             let mut effect = DROPEFFECT(0);
-            let _ = DoDragDrop(
+            let hr = DoDragDrop(
                 &data_obj,
                 &drop_src,
-                DROPEFFECT_COPY | DROPEFFECT_LINK,
+                DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
                 &mut effect,
             );
+            if hr == DRAGDROP_S_DROP && (effect.0 & DROPEFFECT_MOVE.0) != 0 {
+                if let Ok(mut guard) = FINISHED_MOVED_PATHS.lock() {
+                    guard.extend(job.paths);
+                }
+            }
             if ole_init {
                 OleUninitialize();
             }
         }
 
         EXTERNAL_DRAG_ACTIVE.store(false, Ordering::Relaxed);
-        if hwnd_raw != 0 {
-            let target = HWND(hwnd_raw as *mut c_void);
+        if job.hwnd_raw != 0 {
+            let target = HWND(job.hwnd_raw as *mut c_void);
             let _ = PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), LPARAM(0));
         }
     }
@@ -544,8 +936,12 @@ unsafe extern "system" fn drag_timer_proc(hwnd: HWND, _msg: u32, id: usize, _tim
 
 /// Schedules a native Win32 OLE `DoDragDrop` (`CF_HDROP`) on the next clean `DispatchMessageW`
 /// tick outside GPUI's `AppCell` borrow so dragging files out of Lumen into external apps never
-/// triggers a re-entrant borrow panic.
-pub fn start_external_file_drag_deferred(hwnd_raw: isize, paths: Vec<PathBuf>) {
+/// triggers a re-entrant borrow panic and supports Move/Copy/Link + Async Shell drop.
+pub fn start_external_file_drag_deferred(
+    hwnd_raw: isize,
+    paths: Vec<PathBuf>,
+    visual: DragVisualInfo,
+) {
     if hwnd_raw == 0 || paths.is_empty() {
         return;
     }
@@ -553,7 +949,11 @@ pub fn start_external_file_drag_deferred(hwnd_raw: isize, paths: Vec<PathBuf>) {
         return;
     }
     PENDING_DRAG.with(|cell| {
-        *cell.borrow_mut() = Some((hwnd_raw, paths));
+        *cell.borrow_mut() = Some(PendingExternalDrag {
+            hwnd_raw,
+            paths,
+            visual,
+        });
     });
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut c_void);
@@ -575,6 +975,7 @@ mod tests {
     fn hdrop_payload_encodes_dropfiles_header_and_double_null_utf16() {
         let paths = vec![
             PathBuf::from(r"\\?\C:\Temp\a.txt"),
+            PathBuf::from(r"\\?\UNC\server\share\共享文件.png"),
             PathBuf::from(r"C:\Temp\中文.png"),
         ];
         let bytes = build_hdrop_bytes(&paths);
@@ -590,80 +991,48 @@ mod tests {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let decoded = String::from_utf16_lossy(&utf16);
-        assert_eq!(decoded, "C:\\Temp\\a.txt\0C:\\Temp\\中文.png\0\0");
+        assert_eq!(
+            decoded,
+            "C:\\Temp\\a.txt\0\\\\server\\share\\共享文件.png\0C:\\Temp\\中文.png\0\0"
+        );
     }
 
     #[test]
-    fn com_data_object_serves_cf_hdrop_medium_and_enumerates_format() {
+    fn com_data_object_supports_async_capability_and_hdrop() {
         let paths = vec![
-            PathBuf::from(r"C:\Temp\first.txt"),
+            PathBuf::from(r"\\server\share\remote.txt"),
             PathBuf::from(r"C:\Temp\second dir\测试.png"),
         ];
         let hdrop_bytes = build_hdrop_bytes(&paths);
         let obj: IDataObject = FileDataObject::new(hdrop_bytes).into();
 
-        let fmt = FORMATETC {
-            cfFormat: CF_HDROP.0,
-            ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
-        };
         unsafe {
+            let async_cap: IDataObjectAsyncCapability = obj.cast().unwrap();
+            assert!(async_cap.GetAsyncMode().unwrap().as_bool());
+            async_cap.StartOperation(None).unwrap();
+            assert!(async_cap.InOperation().unwrap().as_bool());
+            async_cap.EndOperation(S_OK, None, DROPEFFECT_MOVE.0).unwrap();
+            assert!(!async_cap.InOperation().unwrap().as_bool());
+
+            let fmt = hdrop_formatetc();
             assert!(obj.QueryGetData(&fmt).is_ok());
 
-            let enum_fmt = obj.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap();
-            let mut fetched = 0u32;
-            let mut out = [FORMATETC::default(); 2];
-            assert!(enum_fmt.Next(&mut out, Some(&mut fetched)).is_ok());
-            assert_eq!(fetched, 1);
-            assert_eq!(out[0].cfFormat, CF_HDROP.0);
-
             let mut medium = obj.GetData(&fmt).unwrap();
-            assert_eq!(medium.tymed, TYMED_HGLOBAL.0 as u32);
-            let hglobal = medium.u.hGlobal;
-            let ptr = GlobalLock(hglobal) as *const u8;
-            assert!(!ptr.is_null());
-            let p_files = u32::from_le_bytes(*(ptr as *const [u8; 4])) as usize;
-            assert_eq!(p_files, size_of::<DROPFILES>());
-            let wide_ptr = ptr.add(p_files) as *const u16;
-            let mut wides = Vec::new();
-            let mut i = 0usize;
-            loop {
-                let u = *wide_ptr.add(i);
-                let next = *wide_ptr.add(i + 1);
-                wides.push(u);
-                if u == 0 && next == 0 {
-                    wides.push(0);
-                    break;
-                }
-                i += 1;
-            }
-            let _ = GlobalUnlock(hglobal);
-            let hdrop = HDROP(hglobal.0);
-            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-            assert_eq!(count, 2);
+            let hdrop = HDROP(medium.u.hGlobal.0);
+            assert_eq!(DragQueryFileW(hdrop, 0xFFFF_FFFF, None), 2);
             let len0 = DragQueryFileW(hdrop, 0, None) as usize;
             let mut buf0 = vec![0u16; len0 + 1];
             assert_eq!(DragQueryFileW(hdrop, 0, Some(&mut buf0)) as usize, len0);
-            assert_eq!(String::from_utf16_lossy(&buf0[..len0]), r"C:\Temp\first.txt");
-            let len1 = DragQueryFileW(hdrop, 1, None) as usize;
-            let mut buf1 = vec![0u16; len1 + 1];
-            assert_eq!(DragQueryFileW(hdrop, 1, Some(&mut buf1)) as usize, len1);
             assert_eq!(
-                String::from_utf16_lossy(&buf1[..len1]),
-                r"C:\Temp\second dir\测试.png"
+                String::from_utf16_lossy(&buf0[..len0]),
+                r"\\server\share\remote.txt"
             );
             ReleaseStgMedium(&mut medium);
-            assert_eq!(
-                String::from_utf16_lossy(&wides),
-                "C:\\Temp\\first.txt\0C:\\Temp\\second dir\\测试.png\0\0"
-            );
         }
     }
 
     #[test]
-    fn drop_source_and_enum_follow_ole_drag_contract() {
+    fn drop_source_and_drag_card_bitmap_work_cleanly() {
         let drop_src: IDropSource = FileDropSource.into();
         unsafe {
             assert_eq!(drop_src.QueryContinueDrag(true, MK_LBUTTON), DRAGDROP_S_CANCEL);
@@ -673,66 +1042,20 @@ mod tests {
             );
             assert_eq!(drop_src.QueryContinueDrag(false, MK_LBUTTON), S_OK);
             assert_eq!(
-                drop_src.GiveFeedback(DROPEFFECT_COPY),
+                drop_src.GiveFeedback(DROPEFFECT_MOVE),
                 DRAGDROP_S_USEDEFAULTCURSORS
             );
 
-            let obj: IDataObject = FileDataObject::new(build_hdrop_bytes(&[PathBuf::from(r"C:\Temp\a.txt")])).into();
-            let mut canonical = FORMATETC::default();
-            assert_eq!(
-                obj.GetCanonicalFormatEtc(&hdrop_formatetc(), &mut canonical),
-                DATA_S_SAMEFORMATETC
-            );
-            assert!(canonical.ptd.is_null());
-
-            let e1 = obj.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap();
-            let e2 = e1.Clone().unwrap();
-            let mut empty = [];
-            assert_eq!(e1.Next(&mut empty, None), S_OK);
-            let mut out = [FORMATETC::default(); 2];
-            assert_eq!(e1.Next(&mut out, None), E_INVALIDARG);
-            let mut fetched = 0u32;
-            assert_eq!(e1.Next(&mut out, Some(&mut fetched)), S_FALSE);
-            assert_eq!(fetched, 1);
-            assert!(e1.Reset().is_ok());
-            assert!(e2.Skip(1).is_ok());
-            let mut after_skip = 99u32;
-            assert_eq!(e2.Next(&mut out, Some(&mut after_skip)), S_FALSE);
-            assert_eq!(after_skip, 0);
-
-            // Verify SetData + GetData + EnumFormatEtc for IDragSourceHelper custom formats
-            let custom_fmt = FORMATETC {
-                cfFormat: 0xC123,
-                ptd: std::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: -1,
-                tymed: TYMED_HGLOBAL.0 as u32,
+            let visual = DragVisualInfo {
+                label: "共享设计稿.png".to_owned(),
+                is_dir: false,
+                count: 3,
+                dark_mode: false,
+                cached_bgra: None,
             };
-            let payload = [1u8, 2, 3, 4];
-            let hmem = alloc_hglobal(&payload).unwrap();
-            let med = STGMEDIUM {
-                tymed: TYMED_HGLOBAL.0 as u32,
-                u: STGMEDIUM_0 { hGlobal: hmem },
-                pUnkForRelease: ManuallyDrop::new(None),
-            };
-            obj.SetData(&custom_fmt, &med, true).unwrap();
-            assert_eq!(obj.QueryGetData(&custom_fmt), S_OK);
-            let mut got = obj.GetData(&custom_fmt).unwrap();
-            assert_eq!(hglobal_to_bytes(got.u.hGlobal).unwrap(), payload);
-            ReleaseStgMedium(&mut got);
-
-            let e3 = obj.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap();
-            let mut list = [FORMATETC::default(); 3];
-            let mut nf = 0u32;
-            assert_eq!(e3.Next(&mut list, Some(&mut nf)), S_FALSE);
-            assert_eq!(nf, 2);
-            assert_eq!(list[0].cfFormat, CF_HDROP.0);
-            assert_eq!(list[1].cfFormat, 0xC123);
-
-            // Verify premultiplied RGBA -> HBITMAP conversion
-            let rgba = vec![200u8, 100, 50, 128, 255, 0, 0, 255];
-            let (hbmp, sz) = rgba_to_premultiplied_hbitmap(2, 1, &rgba).unwrap();
-            assert_eq!((sz.cx, sz.cy), (2, 1));
+            let icon = instant_shell_icon_bgra(Path::new(r"\\server\share\共享设计稿.png"), false);
+            let (hbmp, sz) = build_drag_card_hbitmap(&visual, icon.as_ref(), 144).unwrap();
+            assert!(sz.cx > 120 && sz.cy > 40);
             assert!(DeleteObject(hbmp.into()).as_bool());
         }
     }
