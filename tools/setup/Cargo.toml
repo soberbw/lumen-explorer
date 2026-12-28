@@ -1,6 +1,6 @@
 [package]
 name = "lumen-setup"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = "z"

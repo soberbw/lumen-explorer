@@ -8288,15 +8288,21 @@ fn location_breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
     }
 }
 
-const HMOS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Medium.ttf");
+const HMOS_MEDIUM_LZMA: &[u8] = include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Medium.ttf.lzma");
 
 pub fn open_main_window(initial_paths: Vec<PathBuf>) {
     let mut settings = AppSettings::load();
     let app = gpui::Application::with_platform(gpui_platform::current_platform(false));
     app.run(move |cx| {
-        let _ = cx.text_system().add_fonts(vec![
-            std::borrow::Cow::Borrowed(HMOS_MEDIUM),
-        ]);
+        if let Ok(mut dec) = lzma_rust2::LzmaReader::new_mem_limit(HMOS_MEDIUM_LZMA, u32::MAX, None) {
+            use std::io::Read as _;
+            let mut font_bytes = Vec::with_capacity(8_300_000);
+            if dec.read_to_end(&mut font_bytes).is_ok() {
+                let _ = cx.text_system().add_fonts(vec![
+                    std::borrow::Cow::Owned(font_bytes),
+                ]);
+            }
+        }
         let (avail_w, avail_h) = cx
             .primary_display()
             .map(|d| {

@@ -13,7 +13,6 @@ log.workspace = true
 parking_lot.workspace = true
 hashbrown.workspace = true
 nucleo.workspace = true
-rayon-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 notify.workspace = true

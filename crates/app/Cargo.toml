@@ -31,7 +31,7 @@ smallvec.workspace = true
 raw-window-handle.workspace = true
 chrono.workspace = true
 sha2.workspace = true
-md-5.workspace = true
+lzma-rust2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 gpui_windows.workspace = true
