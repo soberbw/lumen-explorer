@@ -1700,20 +1700,23 @@ impl LumenWindow {
                         return;
                     };
                     let snap = player.snapshot();
+                    let active_playing =
+                        snap.playing || (snap.want_play && !snap.ended && snap.error.is_none());
+                    let next_dur = snap.duration_ms.max(this.preview.media.duration_ms);
                     let changed_state = this.preview.media.ready != snap.ready
-                        || this.preview.media.playing != snap.playing
+                        || this.preview.media.playing != active_playing
                         || this.preview.media.ended != snap.ended
-                        || this.preview.media.duration_ms != snap.duration_ms
+                        || this.preview.media.duration_ms != next_dur
                         || this.preview.media.muted != snap.muted
                         || this.preview.media.error != snap.error
                         || this.preview.media.position_ms / 180 != snap.position_ms / 180
-                        || (snap.playing && this.preview.media.position_ms != snap.position_ms);
+                        || (active_playing && this.preview.media.position_ms != snap.position_ms);
 
                     this.preview.media.ready = snap.ready;
-                    this.preview.media.playing = snap.playing;
+                    this.preview.media.playing = active_playing;
                     this.preview.media.ended = snap.ended;
                     this.preview.media.position_ms = snap.position_ms;
-                    this.preview.media.duration_ms = snap.duration_ms;
+                    this.preview.media.duration_ms = next_dur;
                     this.preview.media.muted = snap.muted;
                     this.preview.media.error = snap.error.clone();
 
@@ -1736,15 +1739,19 @@ impl LumenWindow {
                         cx.notify();
                     }
 
-                    if snap.playing {
+                    if active_playing {
                         idle_paused_ticks = 0;
-                        wait_ms = if snap.is_video { 33 } else { 150 };
-                    } else if snap.error.is_some()
-                        || (snap.ready
-                            && (!snap.is_video
-                                || snap.video_width == 0
-                                || this.preview.media.frame.is_some())
-                            && idle_paused_ticks >= 3)
+                        wait_ms = if snap.is_video { 33 } else { 80 };
+                    } else if snap.error.is_some() {
+                        this.active_media_polling = false;
+                        keep_going = false;
+                    } else if !snap.ready {
+                        idle_paused_ticks = 0;
+                        wait_ms = 60;
+                    } else if (!snap.is_video
+                        || snap.video_width == 0
+                        || this.preview.media.frame.is_some())
+                        && idle_paused_ticks >= 30
                     {
                         this.active_media_polling = false;
                         keep_going = false;
@@ -1771,7 +1778,12 @@ impl LumenWindow {
             return;
         };
         if entry.is_dir()
-            || entry.is_cloud_placeholder()
+            || (entry.is_cloud_placeholder()
+                && lumen_platform::listing::is_cloud_unhydrated(
+                    &entry.path,
+                    entry.attrs,
+                    entry.size,
+                ))
             || !matches!(entry.category, FileCategory::Audio | FileCategory::Video)
         {
             self.stop_active_media(cx);

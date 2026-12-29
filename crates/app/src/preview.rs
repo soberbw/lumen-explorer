@@ -955,12 +955,21 @@ pub fn render_preview_body(
             } else {
                 0.0
             };
-            let time_text = if total_ms > 0 {
-                format!("{} / {}", format_duration_ms(pos_ms), format_duration_ms(total_ms))
-            } else if state.media.playing {
-                format_duration_ms(pos_ms)
+            let pos_str = if pos_ms == 0 {
+                "00:00".to_owned()
             } else {
+                format_duration_ms(pos_ms)
+            };
+            let time_text = if total_ms > 0 {
+                format!("{pos_str} / {}", format_duration_ms(total_ms))
+            } else if state.media.playing {
+                format!("{pos_str} · 播放中")
+            } else if state.media.error.is_some() {
+                "播放失败".to_owned()
+            } else if state.media.ready {
                 "准备就绪".to_owned()
+            } else {
+                "正在加载…".to_owned()
             };
 
             let p_clone = entry.path.clone();

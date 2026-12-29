@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use windows::Foundation::TimeSpan;
+use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Media::Core::MediaSource;
-use windows::Media::Playback::{MediaPlaybackState, MediaPlayer};
+use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
 use windows::Storage::StorageFile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11SurfaceFromDXGISurface;
-use windows::core::{HSTRING, Interface};
+use windows::core::{HSTRING, IInspectable, Interface};
 
 use crate::thumbs::PreviewBitmap;
 
@@ -32,6 +32,7 @@ pub struct MediaPlaybackSnapshot {
     pub path: PathBuf,
     pub is_video: bool,
     pub ready: bool,
+    pub want_play: bool,
     pub playing: bool,
     pub ended: bool,
     pub position_ms: u64,
@@ -74,6 +75,7 @@ impl NativeMediaPlayer {
             path: path.clone(),
             is_video,
             ready: false,
+            want_play: autoplay,
             playing: false,
             ended: false,
             position_ms: 0,
@@ -367,7 +369,7 @@ fn run_player_thread(
         return;
     }
 
-    let opened = open_player(&path, is_video);
+    let opened = open_player(&path, is_video, autoplay, &snap);
     let (player, mut grabber) = match opened {
         Ok(pair) => pair,
         Err(err) => {
@@ -397,33 +399,6 @@ fn run_player_thread(
             break;
         }
 
-        let wait = if want_play {
-            Duration::from_millis(if is_video { 28 } else { 120 })
-        } else {
-            Duration::from_millis(180)
-        };
-
-        match rx.recv_timeout(wait) {
-            Ok(cmd) => {
-                if handle_cmd(cmd, &player, &snap, &mut want_play, &mut dirty_seek_frame) {
-                    break;
-                }
-                while let Ok(more) = rx.try_recv() {
-                    if handle_cmd(more, &player, &snap, &mut want_play, &mut dirty_seek_frame) {
-                        let _ = player.Pause();
-                        let _ = player.Close();
-                        return;
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-
-        if is_cancelled(&alive, &cur_gen, my_gen) {
-            break;
-        }
-
         if let Ok(session) = player.PlaybackSession() {
             let state = session.PlaybackState().unwrap_or(MediaPlaybackState::None);
             let dur_100ns = session.NaturalDuration().map(|t| t.Duration).unwrap_or(0).max(0);
@@ -433,12 +408,15 @@ fn run_player_thread(
             let vid_w = session.NaturalVideoWidth().unwrap_or(0);
             let vid_h = session.NaturalVideoHeight().unwrap_or(0);
             let is_playing = state == MediaPlaybackState::Playing;
-            let is_ready = state != MediaPlaybackState::None && state != MediaPlaybackState::Opening
+            let is_ready = (state != MediaPlaybackState::None && state != MediaPlaybackState::Opening)
                 || dur_ms > 0
                 || vid_w > 0;
             let ended = !is_playing && want_play && dur_ms > 0 && pos_ms + 150 >= dur_ms;
             if ended {
                 want_play = false;
+            } else if want_play && state == MediaPlaybackState::Paused {
+                // Retry Play once MediaOpened transitioned from Opening -> Paused cleanly.
+                let _ = player.Play();
             }
 
             let mut captured = None;
@@ -461,6 +439,7 @@ fn run_player_thread(
 
             let mut st = snap.lock();
             st.ready = is_ready;
+            st.want_play = want_play;
             st.playing = is_playing;
             st.ended = ended;
             st.position_ms = pos_ms.min(dur_ms.max(pos_ms));
@@ -471,6 +450,33 @@ fn run_player_thread(
                 st.frame = Some(bmp);
                 st.frame_seq = st.frame_seq.wrapping_add(1);
             }
+        }
+
+        if is_cancelled(&alive, &cur_gen, my_gen) {
+            break;
+        }
+
+        let wait = if want_play {
+            Duration::from_millis(if is_video { 28 } else { 50 })
+        } else {
+            Duration::from_millis(90)
+        };
+
+        match rx.recv_timeout(wait) {
+            Ok(cmd) => {
+                if handle_cmd(cmd, &player, &snap, &mut want_play, &mut dirty_seek_frame) {
+                    break;
+                }
+                while let Ok(more) = rx.try_recv() {
+                    if handle_cmd(more, &player, &snap, &mut want_play, &mut dirty_seek_frame) {
+                        let _ = player.Pause();
+                        let _ = player.Close();
+                        return;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
@@ -495,17 +501,24 @@ fn handle_cmd(
                 }
             }
             *want_play = true;
+            let _ = player.SetAutoPlay(true);
             let _ = player.Play();
-            snap.lock().ended = false;
+            let mut st = snap.lock();
+            st.want_play = true;
+            st.ended = false;
         }
         PlayerCmd::Pause => {
             *want_play = false;
+            let _ = player.SetAutoPlay(false);
             let _ = player.Pause();
+            snap.lock().want_play = false;
         }
         PlayerCmd::Toggle => {
             if *want_play {
                 *want_play = false;
+                let _ = player.SetAutoPlay(false);
                 let _ = player.Pause();
+                snap.lock().want_play = false;
             } else {
                 if let Ok(session) = player.PlaybackSession() {
                     let dur = session.NaturalDuration().map(|t| t.Duration).unwrap_or(0);
@@ -515,8 +528,11 @@ fn handle_cmd(
                     }
                 }
                 *want_play = true;
+                let _ = player.SetAutoPlay(true);
                 let _ = player.Play();
-                snap.lock().ended = false;
+                let mut st = snap.lock();
+                st.want_play = true;
+                st.ended = false;
             }
         }
         PlayerCmd::SeekMs(ms) => {
@@ -543,17 +559,106 @@ fn handle_cmd(
     false
 }
 
-fn open_player(path: &Path, is_video: bool) -> Result<(MediaPlayer, Option<D3dFrameGrabber>), String> {
+fn path_to_file_uri(path: &Path) -> Option<HSTRING> {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if let Some(unc) = stripped.strip_prefix(r"UNC\") {
+        return Some(HSTRING::from(format!("file://{}", unc.replace('\\', "/"))));
+    }
+    if let Some(unc) = stripped.strip_prefix(r"\\") {
+        return Some(HSTRING::from(format!("file://{}", unc.replace('\\', "/"))));
+    }
+    let normalized = stripped.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    encoded.push_str("file:///");
+    for &b in normalized.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b':') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Some(HSTRING::from(encoded))
+}
+
+fn open_player(
+    path: &Path,
+    is_video: bool,
+    autoplay: bool,
+    snap: &Arc<Mutex<MediaPlaybackSnapshot>>,
+) -> Result<(MediaPlayer, Option<D3dFrameGrabber>), String> {
     if !path.exists() {
         return Err("文件不存在或已被移动".into());
     }
+
     let h_path = HSTRING::from(path.to_string_lossy().as_ref());
-    let file = StorageFile::GetFileFromPathAsync(&h_path)
-        .and_then(|op| op.join())
-        .map_err(|e| format!("无法打开媒体文件：{e}"))?;
-    let source = MediaSource::CreateFromStorageFile(&file)
-        .map_err(|e| format!("无法解析媒体流：{e}"))?;
+    let source = match StorageFile::GetFileFromPathAsync(&h_path).and_then(|op| op.join()) {
+        Ok(file) => MediaSource::CreateFromStorageFile(&file)
+            .map_err(|e| format!("无法解析媒体流：{e}"))?,
+        Err(sf_err) => {
+            if let Some(uri) = path_to_file_uri(path).and_then(|u| Uri::CreateUri(&u).ok()) {
+                MediaSource::CreateFromUri(&uri)
+                    .map_err(|e| format!("无法打开媒体文件：{sf_err} / {e}"))?
+            } else {
+                return Err(format!("无法打开媒体文件：{sf_err}"));
+            }
+        }
+    };
+
     let player = MediaPlayer::new().map_err(|e| format!("媒体播放器初始化失败：{e}"))?;
+    let _ = player.SetAutoPlay(autoplay);
+
+    let snap_fail = Arc::clone(snap);
+    let _ = player.MediaFailed(&TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(
+        move |_sender, args| {
+            let msg = args
+                .as_ref()
+                .and_then(|a| a.ErrorMessage().ok())
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let err_code = args
+                .as_ref()
+                .and_then(|a| a.ExtendedErrorCode().ok())
+                .map(|hr| hr.0 as u32)
+                .unwrap_or(0);
+            let mut st = snap_fail.lock();
+            st.want_play = false;
+            st.playing = false;
+            st.error = Some(if msg.trim().is_empty() {
+                format!("无法播放此媒体文件（0x{err_code:08X}，系统解码器不支持或音频设备未就绪）")
+            } else {
+                format!("无法播放：{msg}")
+            });
+            Ok(())
+        },
+    ));
+
+    let snap_open = Arc::clone(snap);
+    let _ = player.MediaOpened(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
+        move |sender, _| {
+            if let Some(p) = sender.as_ref() {
+                if let Ok(session) = p.PlaybackSession() {
+                    let dur = session
+                        .NaturalDuration()
+                        .map(|t| (t.Duration.max(0) / 10_000) as u64)
+                        .unwrap_or(0);
+                    let vw = session.NaturalVideoWidth().unwrap_or(0);
+                    let vh = session.NaturalVideoHeight().unwrap_or(0);
+                    let mut st = snap_open.lock();
+                    st.ready = true;
+                    if dur > 0 {
+                        st.duration_ms = dur;
+                    }
+                    st.video_width = vw;
+                    st.video_height = vh;
+                    if st.want_play {
+                        let _ = p.Play();
+                    }
+                }
+            }
+            Ok(())
+        },
+    ));
 
     let grabber = if is_video {
         if let Some(g) = D3dFrameGrabber::new() {
@@ -624,6 +729,10 @@ mod tests {
         }
         let s = player.snapshot();
         assert!(s.error.is_none(), "unexpected wav open error: {:?}", s.error);
+        player.play();
+        std::thread::sleep(Duration::from_millis(80));
+        let s2 = player.snapshot();
+        assert!(s2.error.is_none(), "unexpected wav play error: {:?}", s2.error);
         player.stop();
     }
 }
