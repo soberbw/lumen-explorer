@@ -16,6 +16,7 @@ zip.workspace = true
 sevenz-rust2.workspace = true
 tar.workspace = true
 flate2.workspace = true
+resvg.workspace = true
 memchr.workspace = true
 
 [dev-dependencies]

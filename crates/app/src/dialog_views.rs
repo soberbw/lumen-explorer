@@ -8,9 +8,9 @@ use gpui::{
 use lumen_core::format::{format_exact_bytes, format_size, format_timestamp_full_ms};
 use lumen_core::history::Location;
 use lumen_core::rename::CaseMode;
-use lumen_core::workspace::{Density, ThemeMode};
-use lumen_platform::transfer::{ConflictAction, VerifyMode};
-use lumen_ui::theme::{FW_MEDIUM, FW_SEMIBOLD, SCALES, ThemePalette, UI_FONT, hex, scaled_px};
+use lumen_core::workspace::ThemeMode;
+use lumen_platform::transfer::ConflictAction;
+use lumen_ui::theme::{FW_MEDIUM, FW_SEMIBOLD, ThemePalette, UI_FONT, hex, scaled_px};
 use lumen_ui::{ButtonTone, action_button, hairline_h, switch_control, toolbar_chip};
 
 use crate::commands::{COMMANDS, CommandId};
@@ -115,12 +115,14 @@ pub fn render_active_dialog(
             let scale_f = (win.services.settings.scale_pct as f32 / 100.0).max(0.5);
             let ql_h = ((vp_h / scale_f) * 0.66).clamp(400.0, 860.0);
             let preview_hooks = win.preview_hooks("ql-img-box", cx);
+            let media_hooks = win.preview_media_hooks(cx);
             let preview_el = render_preview_body(
                 &win.preview,
                 pal,
                 true,
                 Some(ql_h),
                 Some(&preview_hooks),
+                Some(&media_hooks),
                 Some(pdf_prev),
                 Some(pdf_next),
                 Some(open_ext),
@@ -1401,8 +1403,8 @@ pub fn render_active_dialog(
             let el = div()
                 .flex()
                 .flex_col()
-                .gap(scaled_px(4.0))
-                .child(setting_section_label("系统集成与自动更新", pal))
+                .gap(scaled_px(6.0))
+                .child(setting_section_label("系统集成与更新", pal))
                 .child(setting_row(
                     "设为默认资源管理器",
                     Some("接管当前用户的文件夹与磁盘打开方式，可随时还原"),
@@ -1492,7 +1494,7 @@ pub fn render_active_dialog(
                     pal,
                 ))
                 .child(div().py(scaled_px(2.0)).child(hairline_h(pal)))
-                .child(setting_section_label("外观与视图", pal))
+                .child(setting_section_label("外观与常用", pal))
                 .child(setting_row(
                     "外观主题",
                     None,
@@ -1505,42 +1507,6 @@ pub fn render_active_dialog(
                                     move |this, _, window, cx| {
                                         this.services.settings.theme = tm;
                                         this.apply_theme_and_scale(window);
-                                        let _ = this.services.settings.save();
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
-                    ),
-                    pal,
-                ))
-                .child(setting_row(
-                    "界面缩放",
-                    None,
-                    div().flex().items_center().gap(scaled_px(5.0)).children(
-                        SCALES.into_iter().enumerate().map(|(i, pct)| {
-                            toolbar_chip(("st-sc", i), format!("{pct}%"), s.scale_pct == pct, pal).on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.services.settings.scale_pct = pct;
-                                    this.apply_theme_and_scale(window);
-                                    let _ = this.services.settings.save();
-                                    cx.notify();
-                                },
-                            ))
-                        }),
-                    ),
-                    pal,
-                ))
-                .child(setting_row(
-                    "列表紧凑度",
-                    None,
-                    div().flex().items_center().gap(scaled_px(6.0)).children(
-                        [Density::Compact, Density::Standard, Density::Comfortable]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, dn)| {
-                                toolbar_chip(("st-dn", i), dn.label_zh(), s.density == dn, pal).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.services.settings.density = dn;
                                         let _ = this.services.settings.save();
                                         cx.notify();
                                     },
@@ -1572,45 +1538,6 @@ pub fn render_active_dialog(
                     pal,
                 ))
                 .child(setting_row(
-                    "列表显示列",
-                    None,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(scaled_px(6.0))
-                        .child(toolbar_chip("st-cm", "修改时间", s.columns.show_modified, pal).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.services.settings.columns.show_modified = !this.services.settings.columns.show_modified;
-                                let _ = this.services.settings.save();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(toolbar_chip("st-ck", "类型", s.columns.show_kind, pal).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.services.settings.columns.show_kind = !this.services.settings.columns.show_kind;
-                                let _ = this.services.settings.save();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(toolbar_chip("st-cmed", "媒体信息", s.columns.show_media, pal).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.services.settings.columns.show_media = !this.services.settings.columns.show_media;
-                                let _ = this.services.settings.save();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(toolbar_chip("st-csz", "大小", s.columns.show_size, pal).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.services.settings.columns.show_size = !this.services.settings.columns.show_size;
-                                let _ = this.services.settings.save();
-                                cx.notify();
-                            }),
-                        )),
-                    pal,
-                ))
-                .child(div().py(scaled_px(2.0)).child(hairline_h(pal)))
-                .child(setting_section_label("浏览与文件安全", pal))
-                .child(setting_row(
                     "显示隐藏文件与文件夹",
                     None,
                     switch_control("st-hid", s.show_hidden, pal).on_click(cx.listener(|this, _, _, cx| {
@@ -1619,61 +1546,7 @@ pub fn render_active_dialog(
                     pal,
                 ))
                 .child(setting_row(
-                    "文件夹始终排在文件之前",
-                    None,
-                    switch_control("st-ff", s.folders_first, pal).on_click(cx.listener(|this, _, _, cx| {
-                        this.services.settings.folders_first = !this.services.settings.folders_first;
-                        let ff = this.services.settings.folders_first;
-                        for t in &mut this.tabs {
-                            t.left.sort.folders_first = ff;
-                            t.left.recompute_visible();
-                            if let Some(ref mut r) = t.right {
-                                r.sort.folders_first = ff;
-                                r.recompute_visible();
-                            }
-                        }
-                        let _ = this.services.settings.save();
-                        cx.notify();
-                    })),
-                    pal,
-                ))
-                .child(setting_row(
-                    "启动时恢复上次打开的标签页",
-                    None,
-                    switch_control("st-sess", s.restore_last_session, pal).on_click(cx.listener(|this, _, _, cx| {
-                        this.services.settings.restore_last_session = !this.services.settings.restore_last_session;
-                        let _ = this.services.settings.save();
-                        cx.notify();
-                    })),
-                    pal,
-                ))
-                .child(setting_row(
-                    "复制/移动后校验文件完整性",
-                    None,
-                    div().flex().items_center().gap(scaled_px(6.0)).children(
-                        [
-                            (VerifyMode::Off, "关闭"),
-                            (VerifyMode::Quick, "快速大小"),
-                            (VerifyMode::FullSha256, "SHA-256"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (vm, lbl))| {
-                            toolbar_chip(("st-vf", i), lbl, s.verify_after_copy == vm, pal).on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.services.settings.verify_after_copy = vm;
-                                    let _ = this.services.settings.save();
-                                    cx.notify();
-                                },
-                            ))
-                        }),
-                    ),
-                    pal,
-                ))
-                .child(div().py(scaled_px(2.0)).child(hairline_h(pal)))
-                .child(setting_section_label("全盘索引与配置备份", pal))
-                .child(setting_row(
-                    format!("全盘文件名索引：{} 条（去重名称 {}）", idx_stats.total_items, idx_stats.unique_names),
+                    format!("全盘文件名索引：{} 条", idx_stats.total_items),
                     Some(&idx_stats.message),
                     action_button("st-reidx", "重建索引", ButtonTone::Secondary, idx_stats.indexing, pal)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1685,7 +1558,7 @@ pub fn render_active_dialog(
                 .child(
                     div()
                         .px(scaled_px(8.0))
-                        .pt(scaled_px(10.0))
+                        .pt(scaled_px(12.0))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1696,49 +1569,18 @@ pub fn render_active_dialog(
                                 .flex_1()
                                 .text_size(scaled_px(11.5))
                                 .text_color(pal.text_subtle)
-                                .child("详细属性与校验：Alt+Enter · 按 Esc 关闭设置"),
+                                .child("命令面板 Ctrl+Shift+P · 按 Esc 关闭"),
                         )
                         .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(scaled_px(8.0))
-                                .child(
-                                    action_button("st-exp", "导出配置", ButtonTone::Secondary, false, pal)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let backup = lumen_platform::paths::app_data_dir().join("settings-backup.json");
-                                            match this.services.settings.export_to(&backup) {
-                                                Ok(()) => this.push_toast(format!("已导出配置至 {}", backup.to_string_lossy()), cx),
-                                                Err(e) => this.push_error(format!("导出失败：{e}"), cx),
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    action_button("st-imp", "恢复备份", ButtonTone::Secondary, false, pal)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let backup = lumen_platform::paths::app_data_dir().join("settings-backup.json");
-                                            match crate::settings::AppSettings::import_from(&backup) {
-                                                Ok(loaded) => {
-                                                    this.services.settings = loaded;
-                                                    this.apply_theme_and_scale(window);
-                                                    this.push_toast("已恢复配置备份", cx);
-                                                }
-                                                Err(e) => this.push_error(format!("恢复失败：{e}"), cx),
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    action_button("st-ok", "完成", ButtonTone::Primary, false, pal)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dialog = None;
-                                            cx.notify();
-                                        })),
-                                ),
+                            action_button("st-ok", "完成", ButtonTone::Primary, false, pal)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dialog = None;
+                                    cx.notify();
+                                })),
                         ),
                 )
                 .into_any_element();
-            ("设置".to_owned(), 640.0, el)
+            ("设置".to_owned(), 560.0, el)
         }
     };
 

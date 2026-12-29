@@ -202,7 +202,7 @@ pub struct ActiveTransferJob {
 
 pub struct ColumnNode {
     pub dir: PathBuf,
-    pub entries: Vec<Entry>,
+    pub entries: Arc<Vec<Entry>>,
     pub loading: bool,
     pub error: Option<String>,
     pub selected_path: Option<PathBuf>,
@@ -215,7 +215,7 @@ pub struct PaneState {
     pub history: NavHistory,
     pub location: Location,
     pub raw_entries: Vec<Entry>,
-    pub visible_entries: Vec<Entry>,
+    pub visible_entries: Arc<Vec<Entry>>,
     pub loading: bool,
     pub error: Option<String>,
     pub selection: HashSet<PathBuf>,
@@ -225,22 +225,23 @@ pub struct PaneState {
     pub view_mode: ViewMode,
     pub sort: SortSpec,
     pub grid_size: f32,
+    pub grid_cols: usize,
     pub generation: u64,
     pub cancel_flag: Arc<AtomicBool>,
     pub list_scroll: UniformListScrollHandle,
-    pub grid_scroll: ScrollHandle,
+    pub grid_scroll: UniformListScrollHandle,
     pub gallery_strip_scroll: ScrollHandle,
     pub expanded_dirs: HashSet<PathBuf>,
     pub expanded_children: HashMap<PathBuf, Vec<Entry>>,
     pub expanded_loading: HashSet<PathBuf>,
-    pub detail_rows: Vec<(usize, Entry)>,
+    pub detail_rows: Arc<Vec<(usize, Entry)>>,
     pub columns: Vec<ColumnNode>,
     pub active_col: usize,
     pub columns_h_scroll: ScrollHandle,
     pub compare_marks: Option<HashMap<String, DiffKind>>,
     pub compare_only_diffs: bool,
     pub archive_all: Vec<ArchiveEntryInfo>,
-    pub watcher: Option<(PathBuf, notify::RecommendedWatcher)>,
+    pub watcher: Option<(Vec<PathBuf>, notify::RecommendedWatcher)>,
 }
 
 impl PaneState {
@@ -251,7 +252,7 @@ impl PaneState {
             history: NavHistory::new(initial.clone()),
             location: initial,
             raw_entries: Vec::new(),
-            visible_entries: Vec::new(),
+            visible_entries: Arc::new(Vec::new()),
             loading: false,
             error: None,
             selection: HashSet::new(),
@@ -265,15 +266,16 @@ impl PaneState {
             view_mode: settings.default_view_mode,
             sort,
             grid_size: 132.0,
+            grid_cols: 4,
             generation: 0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             list_scroll: UniformListScrollHandle::new(),
-            grid_scroll: ScrollHandle::new(),
+            grid_scroll: UniformListScrollHandle::new(),
             gallery_strip_scroll: ScrollHandle::new(),
             expanded_dirs: HashSet::new(),
             expanded_children: HashMap::new(),
             expanded_loading: HashSet::new(),
-            detail_rows: Vec::new(),
+            detail_rows: Arc::new(Vec::new()),
             columns: Vec::new(),
             active_col: 0,
             columns_h_scroll: ScrollHandle::new(),
@@ -341,7 +343,7 @@ impl PaneState {
 
     pub fn recompute_visible(&mut self) {
         let prev_selected = self.selection.clone();
-        self.visible_entries = self.filter_and_sort_slice(&self.raw_entries, true);
+        self.visible_entries = Arc::new(self.filter_and_sort_slice(&self.raw_entries, true));
         self.rebuild_detail_rows_inner(&prev_selected);
     }
 
@@ -351,16 +353,20 @@ impl PaneState {
     }
 
     fn rebuild_detail_rows_inner(&mut self, prev_selected: &HashSet<PathBuf>) {
-        let mut out: Vec<(usize, Entry)> = Vec::with_capacity(self.visible_entries.len());
-        let top = self.visible_entries.clone();
-        for e in top {
-            self.push_detail_subtree(&e, 0, &mut out);
+        if self.view_mode == ViewMode::Details || !self.expanded_dirs.is_empty() {
+            let mut out: Vec<(usize, Entry)> = Vec::with_capacity(self.visible_entries.len());
+            let top = self.visible_entries.clone();
+            for e in top.iter() {
+                self.push_detail_subtree(e, 0, &mut out);
+            }
+            self.detail_rows = Arc::new(out);
+        } else {
+            self.detail_rows = Arc::new(Vec::new());
         }
-        self.detail_rows = out;
 
         let mut valid_paths: HashSet<&PathBuf> = self.visible_entries.iter().map(|e| &e.path).collect();
         if self.view_mode == ViewMode::Details {
-            for (_, e) in &self.detail_rows {
+            for (_, e) in self.detail_rows.iter() {
                 valid_paths.insert(&e.path);
             }
         }
@@ -524,16 +530,16 @@ impl PaneState {
         self.selection.clear();
         if self.view_mode == ViewMode::Columns {
             if let Some(col) = self.columns.get(self.active_col) {
-                for e in &col.entries {
+                for e in col.entries.iter() {
                     self.selection.insert(e.path.clone());
                 }
             }
         } else if self.use_detail_rows() {
-            for (_, e) in &self.detail_rows {
+            for (_, e) in self.detail_rows.iter() {
                 self.selection.insert(e.path.clone());
             }
         } else {
-            for e in &self.visible_entries {
+            for e in self.visible_entries.iter() {
                 self.selection.insert(e.path.clone());
             }
         }
@@ -600,9 +606,11 @@ pub struct SharedServices {
     pub preview_cache: BoundedPreviewCache,
     pub dir_sizes: HashMap<PathBuf, u64>,
     pub dir_size_pending: HashSet<PathBuf>,
+    pub media_cache: HashMap<PathBuf, lumen_core::MediaMeta>,
     pub media_pending: HashSet<PathBuf>,
     pub shelf: Vec<PathBuf>,
     pub tags: TagStore,
+    pub tags_snap: Arc<TagStore>,
     pub jobs: Vec<ActiveTransferJob>,
     pub dialog_jump: DialogJumpService,
     pub updater: UpdaterService,
@@ -615,6 +623,7 @@ impl SharedServices {
         index.load_or_build_async(None);
         let drives = lumen_platform::drives::list_drives();
         let tags = TagStore::load(&Self::tags_file_path());
+        let tags_snap = Arc::new(tags.clone());
         let updater = UpdaterService::start(settings.auto_update);
         let dialog_jump = DialogJumpService::start(DialogJumpSnapshot {
             enabled: settings.dialog_quick_jump,
@@ -631,14 +640,20 @@ impl SharedServices {
             preview_cache: BoundedPreviewCache::default(),
             dir_sizes: HashMap::new(),
             dir_size_pending: HashSet::new(),
+            media_cache: HashMap::new(),
             media_pending: HashSet::new(),
             shelf: Vec::new(),
             tags,
+            tags_snap,
             jobs: Vec::new(),
             dialog_jump,
             updater,
             next_id: 1,
         }
+    }
+
+    pub fn sync_tags_snap(&mut self) {
+        self.tags_snap = Arc::new(self.tags.clone());
     }
 
     pub fn tags_file_path() -> PathBuf {
@@ -752,11 +767,11 @@ mod tests {
         let settings = AppSettings::default();
         let mut pane = PaneState::new(Location::Path(root.clone()), &settings);
         pane.view_mode = ViewMode::Columns;
-        pane.visible_entries = vec![mk_entry(&root, "root.txt")];
+        pane.visible_entries = Arc::new(vec![mk_entry(&root, "root.txt")]);
         pane.columns = vec![
             ColumnNode {
                 dir: root.clone(),
-                entries: vec![mk_entry(&root, "root.txt")],
+                entries: Arc::new(vec![mk_entry(&root, "root.txt")]),
                 loading: false,
                 error: None,
                 selected_path: Some(sub.clone()),
@@ -766,7 +781,7 @@ mod tests {
             },
             ColumnNode {
                 dir: sub.clone(),
-                entries: vec![mk_entry(&sub, "a.txt"), mk_entry(&sub, "b.txt")],
+                entries: Arc::new(vec![mk_entry(&sub, "a.txt"), mk_entry(&sub, "b.txt")]),
                 loading: false,
                 error: None,
                 selected_path: None,
@@ -790,12 +805,12 @@ mod tests {
         let settings = AppSettings::default();
         let mut pane = PaneState::new(Location::Path(dir.clone()), &settings);
         pane.view_mode = ViewMode::Details;
-        pane.visible_entries = vec![
+        pane.visible_entries = Arc::new(vec![
             mk_entry(&dir, "0.txt"),
             mk_entry(&dir, "1.txt"),
             mk_entry(&dir, "2.txt"),
             mk_entry(&dir, "3.txt"),
-        ];
+        ]);
 
         pane.select_single(1);
         pane.range_select(3);

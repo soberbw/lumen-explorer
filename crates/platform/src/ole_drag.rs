@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, CreateSolidBrush,
     DEFAULT_CHARSET, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DeleteDC,
     DeleteObject, DrawTextW, FF_SWISS, FillRect, GetDIBits, GetObjectW, GetTextExtentPoint32W,
-    HBITMAP, LOGFONTW, OUT_DEFAULT_PRECIS, SelectObject, SetBkColor, SetTextColor,
+    HBITMAP, InvalidateRect, LOGFONTW, OUT_DEFAULT_PRECIS, SelectObject, SetBkColor, SetTextColor,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
@@ -65,6 +65,7 @@ struct PendingExternalDrag {
 }
 
 static FINISHED_MOVED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static FINISHED_DROPPED_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 thread_local! {
     static PENDING_DRAG: RefCell<Option<PendingExternalDrag>> = const { RefCell::new(None) };
@@ -72,6 +73,14 @@ thread_local! {
 
 pub fn take_finished_drag_moved_paths() -> Vec<PathBuf> {
     if let Ok(mut guard) = FINISHED_MOVED_PATHS.lock() {
+        std::mem::take(&mut *guard)
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn take_finished_drag_dropped_paths() -> Vec<PathBuf> {
+    if let Ok(mut guard) = FINISHED_DROPPED_PATHS.lock() {
         std::mem::take(&mut *guard)
     } else {
         Vec::new()
@@ -232,10 +241,17 @@ struct FileDataObject {
     extra: RefCell<Vec<StoredFormat>>,
     async_mode: Cell<bool>,
     in_operation: Cell<bool>,
+    notify_hwnd: isize,
+    notify_paths: Vec<PathBuf>,
 }
 
 impl FileDataObject {
+    #[allow(dead_code)]
     fn new(hdrop_bytes: Vec<u8>) -> Self {
+        Self::with_notify(hdrop_bytes, 0, Vec::new())
+    }
+
+    fn with_notify(hdrop_bytes: Vec<u8>, notify_hwnd: isize, notify_paths: Vec<PathBuf>) -> Self {
         Self {
             hdrop_bytes,
             extra: RefCell::new(Vec::new()),
@@ -243,6 +259,8 @@ impl FileDataObject {
             // on their own thread instead of blocking Lumen's UI loop inside DoDragDrop.
             async_mode: Cell::new(true),
             in_operation: Cell::new(false),
+            notify_hwnd,
+            notify_paths,
         }
     }
 
@@ -439,11 +457,27 @@ impl IDataObjectAsyncCapability_Impl for FileDataObject_Impl {
 
     fn EndOperation(
         &self,
-        _hresult: HRESULT,
+        hresult: HRESULT,
         _pbcreserved: Ref<'_, IBindCtx>,
-        _dweffects: u32,
+        dweffects: u32,
     ) -> windows::core::Result<()> {
         self.in_operation.set(false);
+        if hresult.is_ok() && !self.notify_paths.is_empty() {
+            if (dweffects & DROPEFFECT_MOVE.0) != 0 {
+                if let Ok(mut guard) = FINISHED_MOVED_PATHS.lock() {
+                    guard.extend(self.notify_paths.iter().cloned());
+                }
+            }
+            if let Ok(mut guard) = FINISHED_DROPPED_PATHS.lock() {
+                guard.extend(self.notify_paths.iter().cloned());
+            }
+            if self.notify_hwnd != 0 {
+                let target = HWND(self.notify_hwnd as *mut c_void);
+                unsafe {
+                    let _ = InvalidateRect(Some(target), None, false);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -574,8 +608,41 @@ fn instant_shell_icon_bgra(path: &Path, is_dir: bool) -> Option<(u32, u32, Vec<u
                             &mut bi,
                             DIB_RGB_COLORS,
                         );
-                        let _ = DeleteDC(hdc);
-                        if lines > 0 { Some((w, h, buf)) } else { None }
+                        if lines > 0 {
+                            let has_alpha = buf.chunks_exact(4).any(|px| px[3] != 0);
+                            if !has_alpha {
+                                if !hbm_mask.is_invalid() {
+                                    let mut mask_buf = vec![0u8; (w * h * 4) as usize];
+                                    let mlines = GetDIBits(
+                                        hdc,
+                                        hbm_mask,
+                                        0,
+                                        h,
+                                        Some(mask_buf.as_mut_ptr() as *mut _),
+                                        &mut bi,
+                                        DIB_RGB_COLORS,
+                                    );
+                                    if mlines > 0 {
+                                        for (px, mpx) in buf.chunks_exact_mut(4).zip(mask_buf.chunks_exact(4)) {
+                                            px[3] = if mpx[0] == 0 { 255 } else { 0 };
+                                        }
+                                    } else {
+                                        for px in buf.chunks_exact_mut(4) {
+                                            px[3] = 255;
+                                        }
+                                    }
+                                } else {
+                                    for px in buf.chunks_exact_mut(4) {
+                                        px[3] = 255;
+                                    }
+                                }
+                            }
+                            let _ = DeleteDC(hdc);
+                            Some((w, h, buf))
+                        } else {
+                            let _ = DeleteDC(hdc);
+                            None
+                        }
                     } else {
                         None
                     }
@@ -906,7 +973,8 @@ unsafe extern "system" fn drag_timer_proc(hwnd: HWND, _msg: u32, id: usize, _tim
         {
             let hdrop_bytes = build_hdrop_bytes(&job.paths);
             let ole_init = OleInitialize(None).is_ok();
-            let data_obj: IDataObject = FileDataObject::new(hdrop_bytes).into();
+            let data_obj: IDataObject =
+                FileDataObject::with_notify(hdrop_bytes, job.hwnd_raw, job.paths.clone()).into();
             attach_drag_icon_ghost(hwnd, &data_obj, &job.paths, &job.visual);
             let drop_src: IDropSource = FileDropSource.into();
             let mut effect = DROPEFFECT(0);
@@ -916,8 +984,13 @@ unsafe extern "system" fn drag_timer_proc(hwnd: HWND, _msg: u32, id: usize, _tim
                 DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
                 &mut effect,
             );
-            if hr == DRAGDROP_S_DROP && (effect.0 & DROPEFFECT_MOVE.0) != 0 {
-                if let Ok(mut guard) = FINISHED_MOVED_PATHS.lock() {
+            if hr == DRAGDROP_S_DROP {
+                if (effect.0 & DROPEFFECT_MOVE.0) != 0 {
+                    if let Ok(mut guard) = FINISHED_MOVED_PATHS.lock() {
+                        guard.extend(job.paths.iter().cloned());
+                    }
+                }
+                if let Ok(mut guard) = FINISHED_DROPPED_PATHS.lock() {
                     guard.extend(job.paths);
                 }
             }
@@ -1054,9 +1127,38 @@ mod tests {
                 cached_bgra: None,
             };
             let icon = instant_shell_icon_bgra(Path::new(r"\\server\share\共享设计稿.png"), false);
+            assert!(icon.is_some(), "instant shell icon should resolve pixels");
+            if let Some((_, _, ref bytes)) = icon {
+                assert!(
+                    bytes.chunks_exact(4).any(|px| px[3] > 0),
+                    "icon must have visible alpha pixels"
+                );
+            }
             let (hbmp, sz) = build_drag_card_hbitmap(&visual, icon.as_ref(), 144).unwrap();
             assert!(sz.cx > 120 && sz.cy > 40);
-            assert!(DeleteObject(hbmp.into()).as_bool());
+
+            let ole_init = OleInitialize(None).is_ok();
+            let hdrop_bytes = build_hdrop_bytes(&[PathBuf::from(r"C:\Temp\a.png")]);
+            let data_obj: IDataObject = FileDataObject::new(hdrop_bytes).into();
+            let helper: IDragSourceHelper =
+                CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).unwrap();
+            let shdi = SHDRAGIMAGE {
+                sizeDragImage: sz,
+                ptOffset: POINT { x: 20, y: sz.cy / 2 },
+                hbmpDragImage: hbmp,
+                crColorKey: COLORREF(0xFFFF_FFFF),
+            };
+            let init_res = helper.InitializeFromBitmap(&shdi, &data_obj);
+            assert!(init_res.is_ok(), "InitializeFromBitmap failed: {init_res:?}");
+
+            let enum_fmt = data_obj.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap();
+            let mut fmts = [FORMATETC::default(); 8];
+            let mut fetched = 0u32;
+            let _ = enum_fmt.Next(&mut fmts, Some(&mut fetched));
+            assert!(fetched >= 2, "expected HDROP + DragImage formats stored, got {fetched}");
+            if ole_init {
+                OleUninitialize();
+            }
         }
     }
 }

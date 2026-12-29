@@ -84,7 +84,8 @@ fn to_entry(dir: &Path, data: &WIN32_FIND_DATAW) -> Option<Entry> {
     } else {
         ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
     };
-    let ext: Arc<str> = Arc::from(split_extension(&name, is_dir));
+    let raw_ext = split_extension(&name, is_dir);
+    let ext = intern_ext(raw_ext);
     let category = categorize_extension(&ext, is_dir);
 
     Some(Entry {
@@ -101,6 +102,70 @@ fn to_entry(dir: &Path, data: &WIN32_FIND_DATAW) -> Option<Entry> {
         media: None,
         computed_dir_size: None,
     })
+}
+
+fn intern_ext(ext: &str) -> Arc<str> {
+    use std::sync::OnceLock;
+    macro_rules! cached_ext {
+        ($s:expr) => {{
+            static SLOT: OnceLock<Arc<str>> = OnceLock::new();
+            SLOT.get_or_init(|| Arc::from($s)).clone()
+        }};
+    }
+    match ext {
+        "" => cached_ext!(""),
+        "jpg" => cached_ext!("jpg"),
+        "jpeg" => cached_ext!("jpeg"),
+        "png" => cached_ext!("png"),
+        "webp" => cached_ext!("webp"),
+        "gif" => cached_ext!("gif"),
+        "bmp" => cached_ext!("bmp"),
+        "svg" => cached_ext!("svg"),
+        "psd" => cached_ext!("psd"),
+        "heic" => cached_ext!("heic"),
+        "avif" => cached_ext!("avif"),
+        "tif" => cached_ext!("tif"),
+        "tiff" => cached_ext!("tiff"),
+        "mp4" => cached_ext!("mp4"),
+        "mov" => cached_ext!("mov"),
+        "mkv" => cached_ext!("mkv"),
+        "avi" => cached_ext!("avi"),
+        "webm" => cached_ext!("webm"),
+        "mp3" => cached_ext!("mp3"),
+        "wav" => cached_ext!("wav"),
+        "flac" => cached_ext!("flac"),
+        "m4a" => cached_ext!("m4a"),
+        "ogg" => cached_ext!("ogg"),
+        "txt" => cached_ext!("txt"),
+        "md" => cached_ext!("md"),
+        "pdf" => cached_ext!("pdf"),
+        "doc" => cached_ext!("doc"),
+        "docx" => cached_ext!("docx"),
+        "xls" => cached_ext!("xls"),
+        "xlsx" => cached_ext!("xlsx"),
+        "ppt" => cached_ext!("ppt"),
+        "pptx" => cached_ext!("pptx"),
+        "csv" => cached_ext!("csv"),
+        "json" => cached_ext!("json"),
+        "xml" => cached_ext!("xml"),
+        "html" => cached_ext!("html"),
+        "css" => cached_ext!("css"),
+        "js" => cached_ext!("js"),
+        "ts" => cached_ext!("ts"),
+        "tsx" => cached_ext!("tsx"),
+        "rs" => cached_ext!("rs"),
+        "py" => cached_ext!("py"),
+        "zip" => cached_ext!("zip"),
+        "7z" => cached_ext!("7z"),
+        "rar" => cached_ext!("rar"),
+        "exe" => cached_ext!("exe"),
+        "lnk" => cached_ext!("lnk"),
+        "dll" => cached_ext!("dll"),
+        "ini" => cached_ext!("ini"),
+        "log" => cached_ext!("log"),
+        "dat" => cached_ext!("dat"),
+        other => Arc::from(other),
+    }
 }
 
 /// Inspects a single path via Win32 `FindFirstFileExW`, returning `None` if missing or unreadable.

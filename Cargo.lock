@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-app"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3021,7 +3021,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-core"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "chrono",
  "nucleo",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-formats"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3044,6 +3044,7 @@ dependencies = [
  "lumen-core",
  "memchr",
  "pulldown-cmark",
+ "resvg",
  "sevenz-rust2",
  "syntect",
  "tar",
@@ -3054,9 +3055,10 @@ dependencies = [
 
 [[package]]
 name = "lumen-index"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
+ "bincode",
  "hashbrown 0.16.1",
  "log",
  "lumen-core",
@@ -3065,13 +3067,12 @@ dependencies = [
  "nucleo",
  "parking_lot",
  "serde",
- "serde_json",
  "tempfile",
 ]
 
 [[package]]
 name = "lumen-platform"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -3093,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-ui"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "gpui-pre",
  "gpui-pre-windows",

@@ -345,8 +345,35 @@ pub fn decode_image_wic_bgra(path: &Path, max_px: u32) -> Option<PreviewBitmap> 
     }
 }
 
-/// Fast-path preview image loader (WIC SIMD primary -> pure-Rust fallback -> Shell thumbnail).
+/// Fast-path preview image loader (SVG/PSD native -> WIC SIMD primary -> pure-Rust fallback -> Shell thumbnail).
 pub fn load_preview_image(path: &Path, max_px: u32) -> Option<PreviewBitmap> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "svg" | "svgz") {
+        if let Some(svg) = lumen_formats::vector::render_svg_to_bgra(path, max_px) {
+            return Some(PreviewBitmap {
+                orig_width: svg.orig_width,
+                orig_height: svg.orig_height,
+                width: svg.width,
+                height: svg.height,
+                bgra: Arc::new(svg.bgra),
+            });
+        }
+    }
+    if matches!(ext.as_str(), "psd" | "psb") {
+        if let Some(psd) = lumen_formats::psd::decode_psd_preview(path, max_px) {
+            return Some(PreviewBitmap {
+                orig_width: psd.orig_width,
+                orig_height: psd.orig_height,
+                width: psd.width,
+                height: psd.height,
+                bgra: Arc::new(psd.bgra),
+            });
+        }
+    }
     if let Some(bmp) = decode_image_wic_bgra(path, max_px) {
         return Some(bmp);
     }
@@ -389,8 +416,26 @@ pub fn load_preview_image(path: &Path, max_px: u32) -> Option<PreviewBitmap> {
     })
 }
 
-/// Decodes image thumbnail directly (WIC SIMD first, fast scaling) or extracts Windows Shell thumbnail / icon.
-pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
+fn rgba_thumb_to_bgra(thumb: ThumbnailRgba) -> PreviewBitmap {
+    let mut bgra = match Arc::try_unwrap(thumb.rgba) {
+        Ok(v) => v,
+        Err(a) => (*a).clone(),
+    };
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    PreviewBitmap {
+        orig_width: thumb.width,
+        orig_height: thumb.height,
+        width: thumb.width,
+        height: thumb.height,
+        bgra: Arc::new(bgra),
+    }
+}
+
+/// Decodes image thumbnail directly into BGRA (WIC SIMD / native SVG / native PSD with zero
+/// double pixel-swap) or converts Windows Shell thumbnail / icon once for direct GPUI upload.
+pub fn load_thumbnail_bgra(path: &Path, target_px: u32) -> Option<PreviewBitmap> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -401,8 +446,33 @@ pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
         ext.as_str(),
         "lnk" | "exe" | "url" | "msi" | "ico" | "bat" | "cmd" | "ps1" | "reg" | "dll"
     ) {
-        return extract_shell_icon(path, target_px as i32)
-            .or_else(|| extract_shell_thumbnail(path, target_px as i32, false));
+        let thumb = extract_shell_icon(path, target_px as i32)
+            .or_else(|| extract_shell_thumbnail(path, target_px as i32, false))?;
+        return Some(rgba_thumb_to_bgra(thumb));
+    }
+
+    if matches!(ext.as_str(), "svg" | "svgz") {
+        if let Some(svg) = lumen_formats::vector::render_svg_to_bgra(path, target_px) {
+            return Some(PreviewBitmap {
+                orig_width: svg.orig_width,
+                orig_height: svg.orig_height,
+                width: svg.width,
+                height: svg.height,
+                bgra: Arc::new(svg.bgra),
+            });
+        }
+    }
+
+    if matches!(ext.as_str(), "psd" | "psb") {
+        if let Some(psd) = lumen_formats::psd::decode_psd_preview(path, target_px) {
+            return Some(PreviewBitmap {
+                orig_width: psd.orig_width,
+                orig_height: psd.orig_height,
+                width: psd.width,
+                height: psd.height,
+                bgra: Arc::new(psd.bgra),
+            });
+        }
     }
 
     if matches!(
@@ -410,30 +480,26 @@ pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
         "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "heic" | "heif" | "avif"
     ) {
         if let Some(bmp) = decode_image_wic_bgra(path, target_px) {
-            let mut rgba = match Arc::try_unwrap(bmp.bgra) {
-                Ok(v) => v,
-                Err(a) => (*a).clone(),
-            };
-            for px in rgba.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
-            return Some(ThumbnailRgba {
-                width: bmp.width,
-                height: bmp.height,
-                rgba: Arc::new(rgba),
-            });
+            return Some(bmp);
         }
         if let Ok(meta) = std::fs::metadata(path) {
             if meta.len() <= 48 * 1024 * 1024 {
                 if let Ok(reader) = image::ImageReader::open(path) {
                     if let Ok(guessed) = reader.with_guessed_format() {
                         if let Ok(img) = guessed.decode() {
+                            let (orig_w, orig_h) = (img.width(), img.height());
                             let thumb = img.thumbnail(target_px, target_px).into_rgba8();
                             let (w, h) = thumb.dimensions();
-                            return Some(ThumbnailRgba {
+                            let mut bgra = thumb.into_raw();
+                            for px in bgra.chunks_exact_mut(4) {
+                                px.swap(0, 2);
+                            }
+                            return Some(PreviewBitmap {
+                                orig_width: orig_w,
+                                orig_height: orig_h,
                                 width: w,
                                 height: h,
-                                rgba: Arc::new(thumb.into_raw()),
+                                bgra: Arc::new(bgra),
                             });
                         }
                     }
@@ -442,8 +508,68 @@ pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
         }
     }
 
-    extract_shell_thumbnail(path, target_px as i32, true)
+    if let Some(shell_thumb) = extract_shell_thumbnail(path, target_px as i32, true)
         .or_else(|| extract_shell_thumbnail(path, target_px as i32, false))
+    {
+        return Some(rgba_thumb_to_bgra(shell_thumb));
+    }
+
+    if ext == "pdf" || (ext == "ai" && is_pdf_header(path)) {
+        if let Ok(info) = render_pdf_page(path, 0) {
+            if let Some(rgba) = info.page_rgba {
+                if rgba.width.max(rgba.height) <= target_px {
+                    return Some(rgba_thumb_to_bgra(rgba));
+                }
+                if let Some(img) = image::RgbaImage::from_raw(rgba.width, rgba.height, (*rgba.rgba).clone()) {
+                    let thumb = image::DynamicImage::ImageRgba8(img).thumbnail(target_px, target_px).into_rgba8();
+                    let (w, h) = thumb.dimensions();
+                    let mut bgra = thumb.into_raw();
+                    for px in bgra.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                    return Some(PreviewBitmap {
+                        orig_width: rgba.width,
+                        orig_height: rgba.height,
+                        width: w,
+                        height: h,
+                        bgra: Arc::new(bgra),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Decodes image thumbnail directly (WIC SIMD first, fast scaling) or extracts Windows Shell thumbnail / icon.
+pub fn load_thumbnail(path: &Path, target_px: u32) -> Option<ThumbnailRgba> {
+    let bmp = load_thumbnail_bgra(path, target_px)?;
+    let mut rgba = match Arc::try_unwrap(bmp.bgra) {
+        Ok(v) => v,
+        Err(a) => (*a).clone(),
+    };
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Some(ThumbnailRgba {
+        width: bmp.width,
+        height: bmp.height,
+        rgba: Arc::new(rgba),
+    })
+}
+
+/// Checks whether a file starts with `%PDF-` (e.g. `.pdf` or PDF-compatible `.ai`).
+pub fn is_pdf_header(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    head[..n].starts_with(b"%PDF-")
 }
 
 #[derive(Debug, Clone)]

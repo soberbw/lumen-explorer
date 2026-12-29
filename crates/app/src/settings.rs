@@ -149,7 +149,7 @@ impl Default for AppSettings {
             sidebar_visible: true,
             sidebar_width: 214.0,
             preview_open: true,
-            preview_width: 360.0,
+            preview_width: 300.0,
             confirm_permanent_delete: true,
             verify_after_copy: VerifyMode::Quick,
             restore_last_session: true,
@@ -217,12 +217,14 @@ impl AppSettings {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn export_to(&self, target: &std::path::Path) -> anyhow::Result<()> {
         let json = serde_json::to_vec_pretty(self)?;
         fs::write(target, json)?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn import_from(source: &std::path::Path) -> anyhow::Result<Self> {
         let bytes = fs::read(source)?;
         let clean = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);

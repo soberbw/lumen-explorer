@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use lumen_core::entry::{categorize_extension, split_extension};
+use lumen_core::entry::split_extension;
 use lumen_core::pinyin::{NameMatcher, has_han, spellings_for};
 use lumen_core::{Entry, EntryKind, FileCategory};
 use lumen_platform::drives::{DriveKind, list_drives, volume_root};
@@ -17,6 +17,37 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 const NO_PARENT: u32 = u32::MAX;
+const SNAPSHOT_VERSION: u32 = 2;
+
+fn cat_to_u8(cat: FileCategory) -> u8 {
+    match cat {
+        FileCategory::Folder => 0,
+        FileCategory::Image => 1,
+        FileCategory::Video => 2,
+        FileCategory::Audio => 3,
+        FileCategory::Document => 4,
+        FileCategory::Code => 5,
+        FileCategory::Archive => 6,
+        FileCategory::Executable => 7,
+        FileCategory::Font => 8,
+        FileCategory::Other => 9,
+    }
+}
+
+fn u8_to_cat(v: u8) -> FileCategory {
+    match v {
+        0 => FileCategory::Folder,
+        1 => FileCategory::Image,
+        2 => FileCategory::Video,
+        3 => FileCategory::Audio,
+        4 => FileCategory::Document,
+        5 => FileCategory::Code,
+        6 => FileCategory::Archive,
+        7 => FileCategory::Executable,
+        8 => FileCategory::Font,
+        _ => FileCategory::Other,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexNode {
@@ -27,6 +58,7 @@ pub struct IndexNode {
     pub attrs: u32,
     pub is_dir: bool,
     pub removed: bool,
+    pub category: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,26 +132,44 @@ impl IndexInner {
         id
     }
 
-    fn rebuild_lookups(&mut self) {
-        self.name_to_id.clear();
+    fn rebuild_spellings(&mut self) {
         self.name_spellings.clear();
-        self.children_of.clear();
-        for (i, n) in self.names.iter().enumerate() {
-            self.name_to_id.insert(n.clone(), i as u32);
+        self.name_spellings.reserve(self.names.len());
+        for n in &self.names {
             self.name_spellings.push(if has_han(n) {
                 spellings_for(n)
             } else {
                 Vec::new()
             });
         }
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if !node.removed && node.parent != NO_PARENT {
-                self.children_of
-                    .entry(node.parent)
-                    .or_default()
-                    .push(idx as u32);
+    }
+
+    fn rebuild_mutation_tables(&mut self) {
+        if self.name_to_id.len() != self.names.len() {
+            self.name_to_id.clear();
+            self.name_to_id.reserve(self.names.len());
+            for (i, n) in self.names.iter().enumerate() {
+                self.name_to_id.insert(n.clone(), i as u32);
             }
         }
+        if self.children_of.is_empty() && !self.nodes.is_empty() {
+            for (idx, node) in self.nodes.iter().enumerate() {
+                if !node.removed && node.parent != NO_PARENT {
+                    self.children_of
+                        .entry(node.parent)
+                        .or_default()
+                        .push(idx as u32);
+                }
+            }
+        }
+    }
+
+    /// Drops build-only hash maps after startup/sync so resident memory stays lean.
+    fn trim_search_memory(&mut self) {
+        self.name_to_id.clear();
+        self.name_to_id.shrink_to_fit();
+        self.children_of.clear();
+        self.children_of.shrink_to_fit();
     }
 
     fn reconstruct_path(&self, mut node_id: u32) -> PathBuf {
@@ -201,10 +251,11 @@ impl GlobalIndex {
     }
 
     fn snapshot_path() -> PathBuf {
-        local_cache_dir().join("lumen_index_v1.json")
+        local_cache_dir().join("lumen_index_v2.bin")
     }
 
-    /// Loads persisted snapshot and runs fast unprivileged USN Journal incremental refresh where possible.
+    /// Loads persisted binary snapshot and runs fast unprivileged USN Journal incremental refresh.
+    /// When `custom_roots` is `Some(...)` (isolated tests/benchmarks), never reads or overwrites the user's cache.
     pub fn load_or_build_async(&self, custom_roots: Option<Vec<PathBuf>>) {
         if self.indexing.swap(true, Ordering::SeqCst) {
             return;
@@ -214,16 +265,19 @@ impl GlobalIndex {
         let indexing = self.indexing.clone();
         let count = self.indexed_count.clone();
         let cancel = self.cancel_build.clone();
+        let use_snapshot = custom_roots.is_none();
 
         std::thread::Builder::new()
             .name("lumen-indexer".into())
             .spawn(move || {
                 let t0 = Instant::now();
                 let snap = Self::snapshot_path();
-                if custom_roots.is_none() && snap.exists() {
+                if use_snapshot && snap.exists() {
                     if let Ok(file) = File::open(&snap) {
-                        if let Ok(persisted) = serde_json::from_reader::<_, PersistedIndex>(BufReader::new(file)) {
-                            if persisted.version == 1 && !persisted.nodes.is_empty() {
+                        if let Ok(persisted) =
+                            bincode::deserialize_from::<_, PersistedIndex>(BufReader::new(file))
+                        {
+                            if persisted.version == SNAPSHOT_VERSION && !persisted.nodes.is_empty() {
                                 let mut loaded = IndexInner {
                                     names: persisted.names,
                                     nodes: persisted.nodes,
@@ -231,20 +285,39 @@ impl GlobalIndex {
                                     dir_id_map: persisted.dir_id_map.into_iter().collect(),
                                     ..Default::default()
                                 };
-                                loaded.rebuild_lookups();
+                                loaded.rebuild_spellings();
                                 let mut usn_ok = true;
+                                let mut usn_changed_any = false;
                                 for vol in loaded.volumes.clone() {
                                     if let Some(cur) = vol.cursor {
-                                        match changed_parent_ids(&vol.root, cur.journal_id, cur.next_usn, 8000) {
+                                        match changed_parent_ids(
+                                            &vol.root,
+                                            cur.journal_id,
+                                            cur.next_usn,
+                                            8000,
+                                        ) {
                                             Ok((changed_ids, new_next)) => {
-                                                for fid in changed_ids {
-                                                    if let Some(&dir_node) = loaded.dir_id_map.get(&fid) {
-                                                        refresh_single_dir(&mut loaded, dir_node);
+                                                if !changed_ids.is_empty() {
+                                                    loaded.rebuild_mutation_tables();
+                                                    for fid in changed_ids {
+                                                        if let Some(&dir_node) =
+                                                            loaded.dir_id_map.get(&fid)
+                                                        {
+                                                            refresh_single_dir(&mut loaded, dir_node);
+                                                            usn_changed_any = true;
+                                                        }
                                                     }
                                                 }
-                                                if let Some(v) = loaded.volumes.iter_mut().find(|v| v.root == vol.root) {
+                                                if let Some(v) = loaded
+                                                    .volumes
+                                                    .iter_mut()
+                                                    .find(|v| v.root == vol.root)
+                                                {
                                                     if let Some(ref mut c) = v.cursor {
-                                                        c.next_usn = new_next;
+                                                        if c.next_usn != new_next {
+                                                            c.next_usn = new_next;
+                                                            usn_changed_any = true;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -260,15 +333,16 @@ impl GlobalIndex {
                                 }
 
                                 if usn_ok {
+                                    loaded.trim_search_memory();
                                     let elapsed = t0.elapsed().as_millis() as u64;
                                     loaded.last_build_ms = elapsed;
-                                    loaded.message = format!(
-                                        "索引已就绪（USN 增量同步 {} ms）",
-                                        elapsed
-                                    );
+                                    loaded.message =
+                                        format!("索引已就绪（USN 增量同步 {} ms）", elapsed);
                                     count.store(loaded.nodes.len(), Ordering::Relaxed);
                                     *inner.write() = loaded;
-                                    let _ = save_snapshot(&inner.read(), &snap);
+                                    if usn_changed_any {
+                                        let _ = save_snapshot(&inner.read(), &snap);
+                                    }
                                     indexing.store(false, Ordering::SeqCst);
                                     return;
                                 }
@@ -277,7 +351,15 @@ impl GlobalIndex {
                     }
                 }
 
-                // Full parallel build on fixed local drives (or custom roots for isolated benchmarks/tests).
+                // Clean up obsolete legacy JSON snapshot if present.
+                if use_snapshot {
+                    let old_json = local_cache_dir().join("lumen_index_v1.json");
+                    if old_json.exists() {
+                        let _ = fs::remove_file(old_json);
+                    }
+                }
+
+                // Full parallel build across fixed local drives (or custom roots for isolated tests).
                 let roots: Vec<PathBuf> = custom_roots.unwrap_or_else(|| {
                     list_drives()
                         .into_iter()
@@ -286,41 +368,13 @@ impl GlobalIndex {
                         .collect()
                 });
 
-                let mut fresh = IndexInner::default();
-                for root in &roots {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let cursor = volume_root(root).and_then(|vr| query_journal(&vr));
-                    let root_str = root.to_string_lossy().into_owned();
-                    let root_name_id = fresh.intern_name(&root_str);
-                    let root_node_id = fresh.nodes.len() as u32;
-                    fresh.nodes.push(IndexNode {
-                        parent: NO_PARENT,
-                        name_id: root_name_id,
-                        size: 0,
-                        modified_ms: 0,
-                        attrs: 0x10,
-                        is_dir: true,
-                        removed: false,
-                    });
-                    if let Some(fid) = file_id(root) {
-                        fresh.dir_id_map.insert(fid, root_node_id);
-                    }
-                    walk_subtree_into(&mut fresh, root, root_node_id, &count, &cancel);
-                    fresh.volumes.push(VolumeState {
-                        root: root.clone(),
-                        root_node: root_node_id,
-                        cursor,
-                    });
-                }
-
-                fresh.rebuild_lookups();
+                let mut fresh = build_parallel(&roots, &count, &cancel);
+                fresh.trim_search_memory();
                 let elapsed = t0.elapsed().as_millis() as u64;
                 fresh.last_build_ms = elapsed;
                 fresh.message = format!("全盘索引完成（{} ms）", elapsed);
                 count.store(fresh.nodes.len(), Ordering::Relaxed);
-                if !cancel.load(Ordering::Relaxed) {
+                if use_snapshot && !cancel.load(Ordering::Relaxed) {
                     let _ = save_snapshot(&fresh, &snap);
                 }
                 *inner.write() = fresh;
@@ -331,6 +385,7 @@ impl GlobalIndex {
 
     pub fn refresh_directory(&self, dir: &Path) {
         let mut guard = self.inner.write();
+        guard.rebuild_mutation_tables();
         if let Some(node_id) = guard
             .nodes
             .iter()
@@ -343,6 +398,7 @@ impl GlobalIndex {
         {
             refresh_single_dir(&mut guard, node_id);
         }
+        guard.trim_search_memory();
     }
 
     /// Searches the in-memory index using exact + fuzzy + Chinese Pinyin/initials matching.
@@ -367,6 +423,7 @@ impl GlobalIndex {
             }
         }
 
+        let want_cat_u8 = q.category.map(cat_to_u8);
         let scope_lower = q
             .scope
             .as_ref()
@@ -377,21 +434,17 @@ impl GlobalIndex {
             if node.removed || node.parent == NO_PARENT {
                 continue;
             }
-            let Some(score) = name_scores.get(node.name_id as usize).copied().flatten() else {
-                continue;
-            };
-            if !q.include_hidden && (node.attrs & lumen_core::attrs::HIDDEN != 0) {
-                continue;
-            }
-
-            let name = &guard.names[node.name_id as usize];
-            let ext = split_extension(name, node.is_dir);
-            let cat = categorize_extension(ext, node.is_dir);
-            if let Some(want_cat) = q.category {
-                if cat != want_cat {
+            if let Some(want_c) = want_cat_u8 {
+                if node.category != want_c {
                     continue;
                 }
             }
+            if !q.include_hidden && (node.attrs & lumen_core::attrs::HIDDEN != 0) {
+                continue;
+            }
+            let Some(score) = name_scores.get(node.name_id as usize).copied().flatten() else {
+                continue;
+            };
             if guard.is_ancestry_removed(node.parent) {
                 continue;
             }
@@ -423,7 +476,7 @@ impl GlobalIndex {
                 let node = &guard.nodes[node_idx as usize];
                 let name = &guard.names[node.name_id as usize];
                 let ext = split_extension(name, node.is_dir);
-                let cat = categorize_extension(ext, node.is_dir);
+                let cat = u8_to_cat(node.category);
                 let path = path_opt.unwrap_or_else(|| guard.reconstruct_path(node_idx));
                 SearchHit {
                     score,
@@ -449,6 +502,102 @@ impl GlobalIndex {
             })
             .collect()
     }
+}
+
+fn build_parallel(
+    roots: &[PathBuf],
+    counter: &AtomicUsize,
+    cancel: &AtomicBool,
+) -> IndexInner {
+    if roots.len() <= 1 {
+        let mut fresh = IndexInner::default();
+        if let Some(root) = roots.first() {
+            build_single_root(&mut fresh, root, counter, cancel);
+        }
+        return fresh;
+    }
+
+    let shards: Vec<IndexInner> = std::thread::scope(|scope| {
+        let handles: Vec<_> = roots
+            .iter()
+            .map(|root| {
+                scope.spawn(move || {
+                    let mut local = IndexInner::default();
+                    if !cancel.load(Ordering::Relaxed) {
+                        build_single_root(&mut local, root, counter, cancel);
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    let total_nodes: usize = shards.iter().map(|s| s.nodes.len()).sum();
+    let mut merged = IndexInner::default();
+    merged.nodes.reserve(total_nodes);
+    for shard in shards {
+        let node_offset = merged.nodes.len() as u32;
+        let mut name_remap = Vec::with_capacity(shard.names.len());
+        for (idx, name) in shard.names.into_iter().enumerate() {
+            let new_id = if let Some(&existing) = merged.name_to_id.get(&name) {
+                existing
+            } else {
+                let id = merged.names.len() as u32;
+                merged.name_to_id.insert(name.clone(), id);
+                merged.names.push(name);
+                merged.name_spellings.push(shard.name_spellings[idx].clone());
+                id
+            };
+            name_remap.push(new_id);
+        }
+        for mut node in shard.nodes {
+            if node.parent != NO_PARENT {
+                node.parent += node_offset;
+            }
+            node.name_id = name_remap[node.name_id as usize];
+            merged.nodes.push(node);
+        }
+        for mut vol in shard.volumes {
+            vol.root_node += node_offset;
+            merged.volumes.push(vol);
+        }
+        for (fid, nid) in shard.dir_id_map {
+            merged.dir_id_map.insert(fid, nid + node_offset);
+        }
+    }
+    merged
+}
+
+fn build_single_root(
+    fresh: &mut IndexInner,
+    root: &Path,
+    count: &AtomicUsize,
+    cancel: &AtomicBool,
+) {
+    let cursor = volume_root(root).and_then(|vr| query_journal(&vr));
+    let root_str = root.to_string_lossy().into_owned();
+    let root_name_id = fresh.intern_name(&root_str);
+    let root_node_id = fresh.nodes.len() as u32;
+    fresh.nodes.push(IndexNode {
+        parent: NO_PARENT,
+        name_id: root_name_id,
+        size: 0,
+        modified_ms: 0,
+        attrs: 0x10,
+        is_dir: true,
+        removed: false,
+        category: cat_to_u8(FileCategory::Folder),
+    });
+    if let Some(fid) = file_id(root) {
+        fresh.dir_id_map.insert(fid, root_node_id);
+    }
+    walk_subtree_into(fresh, root, root_node_id, count, cancel);
+    fresh.volumes.push(VolumeState {
+        root: root.to_path_buf(),
+        root_node: root_node_id,
+        cursor,
+    });
 }
 
 trait PathEqIgnoreCase {
@@ -507,6 +656,7 @@ fn walk_subtree_into(
                 attrs: e.attrs,
                 is_dir,
                 removed: false,
+                category: cat_to_u8(e.category),
             });
             let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
             if total % 4096 == 0 && cancel.load(Ordering::Relaxed) {
@@ -548,6 +698,7 @@ fn refresh_single_dir(inner: &mut IndexInner, dir_node: u32) {
             attrs: e.attrs,
             is_dir: e.is_dir(),
             removed: false,
+            category: cat_to_u8(e.category),
         });
         new_children.push(nid);
     }
@@ -558,16 +709,16 @@ fn save_snapshot(inner: &IndexInner, snap_path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = snap_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = snap_path.with_extension("json.tmp");
+    let tmp = snap_path.with_extension("bin.tmp");
     let persisted = PersistedIndex {
-        version: 1,
+        version: SNAPSHOT_VERSION,
         names: inner.names.clone(),
         nodes: inner.nodes.clone(),
         volumes: inner.volumes.clone(),
         dir_id_map: inner.dir_id_map.iter().map(|(&k, &v)| (k, v)).collect(),
     };
     let file = File::create(&tmp)?;
-    serde_json::to_writer(BufWriter::new(file), &persisted)?;
+    bincode::serialize_into(BufWriter::new(file), &persisted)?;
     if snap_path.exists() {
         let _ = fs::remove_file(snap_path);
     }

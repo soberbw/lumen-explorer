@@ -174,15 +174,16 @@ pub fn categorize_extension(ext: &str, is_dir: bool) -> FileCategory {
     let lower = ext.to_ascii_lowercase();
     match lower.as_str() {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif" | "ico" | "svg"
-        | "avif" | "heic" | "heif" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "raf"
-        | "psd" | "ai" => FileCategory::Image,
+        | "svgz" | "avif" | "heic" | "heif" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng"
+        | "raf" | "psd" | "psb" | "ai" | "eps" => FileCategory::Image,
         "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "flv" | "m4v" | "mts"
         | "mpg" | "mpeg" => FileCategory::Video,
         "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma" | "aiff" => {
             FileCategory::Audio
         }
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "markdown"
-        | "rtf" | "csv" | "tsv" | "epub" | "wps" | "et" | "dps" => FileCategory::Document,
+        "pdf" | "doc" | "docx" | "docm" | "xls" | "xlsx" | "xlsm" | "ppt" | "pptx" | "pptm"
+        | "odt" | "ods" | "odp" | "txt" | "md" | "markdown" | "rtf" | "csv" | "tsv" | "epub"
+        | "wps" | "et" | "dps" => FileCategory::Document,
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs"
         | "go" | "java" | "kt" | "swift" | "rb" | "php" | "sh" | "ps1" | "bat" | "cmd"
         | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "scss" | "sql" | "lua"

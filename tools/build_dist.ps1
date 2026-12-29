@@ -21,22 +21,32 @@ Copy-Item $ReleaseExe (Join-Path $PortableDir 'lumen.exe')
 Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $PortableDir 'LICENSE.txt')
 Set-Content -Path (Join-Path $PortableDir 'portable.flag') -Value '' -Encoding ASCII
 Set-Content -Path (Join-Path $PortableDir 'README.txt') -Encoding UTF8 -Value @"
-Lumen 文件资源管理器 v0.2.7 (绿色便携版)
+Lumen 文件资源管理器 v0.2.8 (绿色便携版)
 
 使用方法：
 1. 直接双击运行 lumen.exe 即可。
 2. 由于同目录存在 portable.flag，所有配置文件 (data\) 与搜索/缩略图缓存 (cache\)
    均保存在当前目录中，不会写入系统 AppData，适合 U 盘或独立目录长期使用。
 "@
-python -c "import zipfile, pathlib; d = pathlib.Path(r'$PortableDir'); z = zipfile.ZipFile(r'$PortableZip', 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9); [z.write(p, p.relative_to(d)) for p in sorted(d.rglob('*')) if p.is_file()]; z.close()"
-if ($LASTEXITCODE -ne 0) { throw "Portable ZIP creation failed" }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+if (Test-Path $PortableZip) { Remove-Item -Force $PortableZip }
+[System.IO.Compression.ZipFile]::CreateFromDirectory($PortableDir, $PortableZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
-# 2. Build Self-Contained User Installer + Uninstaller (Lumen-Setup-x64.exe, LZMA extreme)
+# 2. Build Self-Contained User Installer + Uninstaller (Lumen-Setup-x64.exe, LZMA preset 9)
 $LzmaExe = Join-Path $Root 'target\release\lumen.exe.lzma'
-python -c "import lzma, pathlib; raw = pathlib.Path(r'$ReleaseExe').read_bytes(); pathlib.Path(r'$LzmaExe').write_bytes(lzma.compress(raw, format=lzma.FORMAT_ALONE, preset=9 | lzma.PRESET_EXTREME))"
+$SetupManifest = Join-Path $Root 'tools\setup\Cargo.toml'
+cargo run --release --manifest-path $SetupManifest --bin pack_lzma --offline -- $ReleaseExe $LzmaExe
 if ($LASTEXITCODE -ne 0) { throw "LZMA compression failed" }
-cargo build --release --manifest-path (Join-Path $Root 'tools\setup\Cargo.toml') --offline
+cargo build --release --manifest-path $SetupManifest --bin lumen-setup --offline
+if ($LASTEXITCODE -ne 0) { throw "Setup binary build failed" }
 Copy-Item (Join-Path $Root 'tools\setup\target\release\lumen-setup.exe') $SetupExe
 
+$ShaFile = Join-Path $DistDir 'SHA256SUMS.txt'
+$Hashes = foreach ($item in @($PortableZip, $SetupExe)) {
+    $h = (Get-FileHash $item -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$h *$([System.IO.Path]::GetFileName($item))"
+}
+Set-Content -Path $ShaFile -Value $Hashes -Encoding ASCII
+
 Write-Host "Built packages:"
-Get-Item $PortableZip,$SetupExe | Select-Object Name,@{Name='SizeMB';Expression={[math]::Round($_.Length/1MB, 2)}}
+Get-Item $PortableZip,$SetupExe,$ShaFile | Select-Object Name,@{Name='SizeMB';Expression={[math]::Round($_.Length/1MB, 2)}}

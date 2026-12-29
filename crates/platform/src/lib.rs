@@ -4,6 +4,7 @@ pub mod dialog_jump;
 pub mod drives;
 pub mod foldersize;
 pub mod listing;
+pub mod media_player;
 pub mod ole_drag;
 pub mod paths;
 pub mod recycle;
