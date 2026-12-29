@@ -345,6 +345,65 @@ pub fn decode_image_wic_bgra(path: &Path, max_px: u32) -> Option<PreviewBitmap> 
     }
 }
 
+/// Decodes an image from an in-memory buffer (e.g. extracted archive entry or base64 data URI)
+/// directly into GPUI-ready premultiplied/straight BGRA pixels scaled to `max_px`.
+pub fn load_preview_image_from_bytes(ext: &str, bytes: &[u8], max_px: u32) -> Option<PreviewBitmap> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let ext_low = ext.trim_start_matches('.').to_ascii_lowercase();
+    if matches!(ext_low.as_str(), "svg" | "svgz") {
+        let svg = lumen_formats::vector::render_svg_bytes_to_bgra(
+            bytes,
+            ext_low == "svgz",
+            None,
+            max_px,
+        )?;
+        return Some(PreviewBitmap {
+            orig_width: svg.orig_width,
+            orig_height: svg.orig_height,
+            width: svg.width,
+            height: svg.height,
+            bgra: Arc::new(svg.bgra),
+        });
+    }
+    if matches!(ext_low.as_str(), "psd" | "psb") {
+        let psd = lumen_formats::psd::decode_psd_bytes(bytes, max_px)?;
+        return Some(PreviewBitmap {
+            orig_width: psd.orig_width,
+            orig_height: psd.orig_height,
+            width: psd.width,
+            height: psd.height,
+            bgra: Arc::new(psd.bgra),
+        });
+    }
+    if let Ok(img) = image::load_from_memory(bytes) {
+        let (orig_w, orig_h) = (img.width(), img.height());
+        if orig_w == 0 || orig_h == 0 {
+            return None;
+        }
+        let target = max_px.max(32);
+        let scaled = if orig_w.max(orig_h) > target {
+            img.thumbnail(target, target).into_rgba8()
+        } else {
+            img.into_rgba8()
+        };
+        let (w, h) = scaled.dimensions();
+        let mut bgra = scaled.into_raw();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        return Some(PreviewBitmap {
+            orig_width: orig_w,
+            orig_height: orig_h,
+            width: w,
+            height: h,
+            bgra: Arc::new(bgra),
+        });
+    }
+    None
+}
+
 /// Fast-path preview image loader (SVG/PSD native -> WIC SIMD primary -> pure-Rust fallback -> Shell thumbnail).
 pub fn load_preview_image(path: &Path, max_px: u32) -> Option<PreviewBitmap> {
     let ext = path

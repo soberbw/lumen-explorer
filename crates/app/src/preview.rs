@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,17 +11,49 @@ use gpui::{
 };
 use lumen_core::format::{format_duration_ms, format_exact_bytes, format_size, format_timestamp_full_ms};
 use lumen_core::{Entry, FileCategory};
-use lumen_formats::archive::ArchiveEntryInfo;
+use lumen_formats::archive::{ArchiveEntryInfo, is_previewable_archive_image};
 use lumen_formats::highlight::{HighlightedLine, highlight_code};
-use lumen_formats::text::read_text_preview;
-use lumen_platform::foldersize::compute_folder_size;
-use lumen_platform::thumbs::{
-    is_pdf_header, load_cloud_thumbnail_priority, load_preview_image, load_thumbnail,
-    read_media_metadata, read_media_metadata_safe, render_pdf_page,
+use lumen_formats::markdown::{MdBlock, MdDocument, MdSpan, decode_data_image_uri, parse_markdown};
+use lumen_formats::text::{TextEncoding, TextPreview, decode_text_bytes, read_text_preview};
+use lumen_platform::archive_cli::{
+    extract_archive_preview_images_smart, list_archive_smart, read_archive_entry_bytes_smart,
 };
+use lumen_platform::foldersize::compute_folder_size;
+use lumen_platform::listing::is_cloud_unhydrated;
+use lumen_platform::thumbs::{
+    PreviewBitmap, is_pdf_header, load_cloud_thumbnail_priority, load_preview_image,
+    load_preview_image_from_bytes, load_thumbnail, read_media_metadata, read_media_metadata_safe,
+    render_pdf_page,
+};
+use lumen_platform::wide::decode_windows_ansi;
 use lumen_ui::theme::{FW_MEDIUM, FW_SEMIBOLD, MONO_FONT, ThemePalette, hex, scaled_px};
 
 use crate::state::{bgra_to_render_image, rgba_to_render_image};
+
+#[derive(Debug, Clone)]
+pub struct ArchiveImagePreview {
+    pub full_path: String,
+    pub name: String,
+    pub size: u64,
+    pub image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MdImageAsset {
+    pub image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct PreviewExtraHooks {
+    pub on_toggle_md_source: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
+    pub on_select_archive_img: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
+    pub on_open_archive: Option<Rc<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
+    pub on_extract_archive: Option<Rc<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
+}
 
 #[derive(Debug, Clone)]
 pub enum PreviewContent {
@@ -43,6 +76,14 @@ pub enum PreviewContent {
         page_count: u32,
         image: Option<Arc<RenderImage>>,
     },
+    Markdown {
+        doc: MdDocument,
+        images: HashMap<String, MdImageAsset>,
+        raw_text: String,
+        lines: Vec<HighlightedLine>,
+        encoding: String,
+        truncated: bool,
+    },
     Code {
         encoding: String,
         truncated: bool,
@@ -56,6 +97,7 @@ pub enum PreviewContent {
     },
     Archive {
         entries: Vec<ArchiveEntryInfo>,
+        images: Vec<ArchiveImagePreview>,
     },
     Folder {
         files: u64,
@@ -110,6 +152,8 @@ pub struct PreviewState {
     pub img_pan: (f32, f32),
     pub detail_requested: bool,
     pub loaded_max_px: u32,
+    pub md_show_source: bool,
+    pub archive_img_idx: usize,
     pub viewport_bounds: Arc<Cell<Option<Bounds<Pixels>>>>,
 }
 
@@ -126,8 +170,163 @@ impl Default for PreviewState {
             img_pan: (0.0, 0.0),
             detail_requested: false,
             loaded_max_px: 0,
+            md_show_source: false,
+            archive_img_idx: 0,
             viewport_bounds: Arc::new(Cell::new(None)),
         }
+    }
+}
+
+fn preview_bmp_to_render(bmp: &PreviewBitmap) -> Option<Arc<RenderImage>> {
+    bgra_to_render_image(bmp.width, bmp.height, &bmp.bgra)
+}
+
+fn decode_text_smart_bytes(raw: &[u8], max_bytes: usize) -> TextPreview {
+    let total_bytes = raw.len() as u64;
+    let truncated = raw.len() > max_bytes;
+    let slice = &raw[..raw.len().min(max_bytes)];
+    let (mut encoding, mut text, is_binary) = decode_text_bytes(slice);
+    if !is_binary && encoding == TextEncoding::LossyUtf8 {
+        if let Some(ansi) = decode_windows_ansi(slice) {
+            encoding = TextEncoding::Utf8;
+            text = ansi;
+        }
+    }
+    TextPreview {
+        encoding,
+        text,
+        total_bytes,
+        truncated,
+        is_binary,
+    }
+}
+
+fn read_text_smart(path: &Path, max_bytes: usize) -> std::io::Result<TextPreview> {
+    let mut tp = read_text_preview(path, max_bytes)?;
+    if !tp.is_binary && tp.encoding == TextEncoding::LossyUtf8 {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open(path) {
+            let cap = max_bytes.min(tp.total_bytes as usize);
+            let mut buf = vec![0u8; cap];
+            if let Ok(n) = f.read(&mut buf) {
+                buf.truncate(n);
+                if let Some(ansi) = decode_windows_ansi(&buf) {
+                    tp.text = ansi;
+                }
+            }
+        }
+    }
+    Ok(tp)
+}
+
+fn resolve_relative_posix(base_file: &str, rel: &str) -> Option<String> {
+    let rel_norm = rel.replace('\\', "/");
+    if rel_norm.contains("://") {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(parent) = base_file.replace('\\', "/").rsplit_once('/').map(|(p, _)| p) {
+        if !rel_norm.starts_with('/') {
+            for seg in parent.split('/') {
+                if !seg.is_empty() && seg != "." {
+                    parts.push(seg.to_owned());
+                }
+            }
+        }
+    }
+    for seg in rel_norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s.to_owned()),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn resolve_disk_image_path(md_path: &Path, url: &str) -> Option<PathBuf> {
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("data:") {
+        return None;
+    }
+    let raw = if let Some(rest) = url.strip_prefix("file:///") {
+        rest.replace('/', "\\")
+    } else if let Some(rest) = url.strip_prefix("file://") {
+        rest.replace('/', "\\")
+    } else {
+        url.replace('/', "\\")
+    };
+    let candidate = Path::new(&raw);
+    if candidate.is_absolute() {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let base = md_path.parent()?;
+    let joined = base.join(candidate);
+    let mut clean = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::ParentDir => {
+                clean.pop();
+            }
+            Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+    clean.is_file().then_some(clean)
+}
+
+fn build_markdown_preview(
+    display_path: &Path,
+    tp: TextPreview,
+    dark: bool,
+    archive_ctx: Option<(&Path, &str)>,
+    cancel: &AtomicBool,
+) -> PreviewContent {
+    let doc = parse_markdown(&tp.text, 500);
+    let lines = highlight_code(display_path, &tp.text, dark, 420);
+    let mut images = HashMap::new();
+
+    for url in doc.image_urls.iter().take(24) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let bmp = if let Some((ext, raw)) = decode_data_image_uri(url) {
+            load_preview_image_from_bytes(&ext, &raw, 1400)
+        } else if let Some((archive_path, md_inner)) = archive_ctx {
+            resolve_relative_posix(md_inner, url).and_then(|target_inner| {
+                let bytes =
+                    read_archive_entry_bytes_smart(archive_path, &target_inner, 16 * 1024 * 1024)
+                        .ok()?;
+                let ext = target_inner.rsplit('.').next().unwrap_or("");
+                load_preview_image_from_bytes(ext, &bytes, 1400)
+            })
+        } else {
+            resolve_disk_image_path(display_path, url)
+                .and_then(|img_path| load_preview_image(&img_path, 1400))
+        };
+
+        if let Some(bmp) = bmp {
+            if let Some(ri) = preview_bmp_to_render(&bmp) {
+                images.insert(
+                    url.clone(),
+                    MdImageAsset {
+                        image: ri,
+                        width: bmp.orig_width,
+                        height: bmp.orig_height,
+                    },
+                );
+            }
+        }
+    }
+
+    PreviewContent::Markdown {
+        doc,
+        images,
+        raw_text: tp.text,
+        lines,
+        encoding: tp.encoding.label().to_owned(),
+        truncated: tp.truncated,
     }
 }
 
@@ -137,12 +336,102 @@ pub fn load_preview_sync(
     dark: bool,
     max_img_px: u32,
     cancel: &AtomicBool,
+    archive_source: Option<&(PathBuf, String)>,
 ) -> PreviewContent {
     if cancel.load(Ordering::Relaxed) {
         return PreviewContent::Empty;
     }
 
-    if entry.is_cloud_placeholder() {
+    let ext = entry.ext.to_ascii_lowercase();
+    let is_md = matches!(ext.as_str(), "md" | "markdown" | "mdx");
+
+    if let Some((archive_path, inner_path)) = archive_source {
+        if entry.is_dir() {
+            return PreviewContent::BinaryOrFallback {
+                image: None,
+                note: "压缩包内文件夹（双击进入浏览）".into(),
+            };
+        }
+        let max_read = if entry.category == FileCategory::Image
+            || matches!(
+                ext.as_str(),
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub"
+            )
+        {
+            32 * 1024 * 1024
+        } else {
+            512 * 1024
+        };
+        let bytes = match read_archive_entry_bytes_smart(archive_path, inner_path, max_read) {
+            Ok(b) => b,
+            Err(e) => return PreviewContent::BinaryOrFallback {
+                image: None,
+                note: format!("无法从压缩包读取内容：{e}"),
+            },
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return PreviewContent::Empty;
+        }
+        if entry.category == FileCategory::Image {
+            if let Some(bmp) = load_preview_image_from_bytes(&ext, &bytes, max_img_px) {
+                if let Some(ri) = preview_bmp_to_render(&bmp) {
+                    return PreviewContent::Image {
+                        image: ri,
+                        width: bmp.orig_width,
+                        height: bmp.orig_height,
+                    };
+                }
+            }
+            return PreviewContent::Error("无法解码压缩包内的图片格式".into());
+        }
+        if is_md {
+            let tp = decode_text_smart_bytes(&bytes, 256 * 1024);
+            if !tp.is_binary {
+                return build_markdown_preview(
+                    &entry.path,
+                    tp,
+                    dark,
+                    Some((archive_path, inner_path)),
+                    cancel,
+                );
+            }
+        }
+        if matches!(
+            ext.as_str(),
+            "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub" | "rtf" | "csv" | "tsv"
+        ) {
+            if let Some(doc) = lumen_formats::office::extract_document_preview_from_bytes(&ext, &bytes) {
+                let thumb = doc
+                    .thumbnail_jpeg
+                    .as_deref()
+                    .and_then(|tb| load_preview_image_from_bytes("jpg", tb, 512))
+                    .and_then(|bmp| preview_bmp_to_render(&bmp));
+                if !doc.text.trim().is_empty() || thumb.is_some() {
+                    return PreviewContent::Document {
+                        kind_label: doc.kind_label,
+                        text: doc.text,
+                        image: thumb,
+                    };
+                }
+            }
+        }
+        let tp = decode_text_smart_bytes(&bytes, 256 * 1024);
+        if !tp.is_binary && !tp.text.is_empty() {
+            let lines = highlight_code(&entry.path, &tp.text, dark, 360);
+            return PreviewContent::Code {
+                encoding: tp.encoding.label().to_owned(),
+                truncated: tp.truncated,
+                lines,
+                raw_text: tp.text,
+            };
+        }
+        return PreviewContent::BinaryOrFallback {
+            image: None,
+            note: "压缩包内暂不支持该二进制格式直览，可先解压后再打开".into(),
+        };
+    }
+
+    if entry.is_cloud_placeholder() && is_cloud_unhydrated(&entry.path, entry.attrs, entry.size) {
         if matches!(entry.category, FileCategory::Image | FileCategory::Video) {
             let thumb = load_cloud_thumbnail_priority(&entry.path, max_img_px);
             if let Some(t) = thumb {
@@ -192,6 +481,16 @@ pub fn load_preview_sync(
     }
 
     let ext = entry.ext.to_ascii_lowercase();
+    if is_md {
+        match read_text_smart(&entry.path, 256 * 1024) {
+            Ok(tp) if !tp.is_binary => {
+                return build_markdown_preview(&entry.path, tp, dark, None, cancel);
+            }
+            Ok(_) => {}
+            Err(e) => return PreviewContent::Error(format!("读取失败：{e}")),
+        }
+    }
+
     if ext == "pdf" || (ext == "ai" && is_pdf_header(&entry.path)) {
         return match render_pdf_page(&entry.path, pdf_page) {
             Ok(info) => PreviewContent::Pdf {
@@ -275,15 +574,49 @@ pub fn load_preview_sync(
                 fps_milli: meta.fps_milli,
             }
         }
-        FileCategory::Archive => match lumen_formats::archive::list_archive_entries(&entry.path) {
-            Ok(entries) => PreviewContent::Archive { entries },
+        FileCategory::Archive => match list_archive_smart(&entry.path) {
+            Ok(entries) => {
+                let raw_imgs = if entries
+                    .iter()
+                    .any(|e| !e.is_dir && is_previewable_archive_image(&e.full_path))
+                {
+                    extract_archive_preview_images_smart(&entry.path, 12, 16 * 1024 * 1024)
+                } else {
+                    Vec::new()
+                };
+                let mut images = Vec::with_capacity(raw_imgs.len());
+                for (full_path, size, bytes) in raw_imgs {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let ext = full_path.rsplit('.').next().unwrap_or("");
+                    if let Some(bmp) = load_preview_image_from_bytes(ext, &bytes, 1400) {
+                        if let Some(ri) = preview_bmp_to_render(&bmp) {
+                            let name = full_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&full_path)
+                                .to_owned();
+                            images.push(ArchiveImagePreview {
+                                full_path,
+                                name,
+                                size,
+                                image: ri,
+                                width: bmp.orig_width,
+                                height: bmp.orig_height,
+                            });
+                        }
+                    }
+                }
+                PreviewContent::Archive { entries, images }
+            }
             Err(e) => PreviewContent::BinaryOrFallback {
                 image: None,
-                note: e.to_string(),
+                note: format!("暂无法直览该压缩包：{e}"),
             },
         },
         FileCategory::Code | FileCategory::Document => {
-            match read_text_preview(&entry.path, 128 * 1024) {
+            match read_text_smart(&entry.path, 128 * 1024) {
                 Ok(tp) if !tp.is_binary => {
                     let lines = highlight_code(&entry.path, &tp.text, dark, 360);
                     PreviewContent::Code {
@@ -305,7 +638,7 @@ pub fn load_preview_sync(
             }
         }
         _ => {
-            if let Ok(tp) = read_text_preview(&entry.path, 64 * 1024) {
+            if let Ok(tp) = read_text_smart(&entry.path, 64 * 1024) {
                 if !tp.is_binary && !tp.text.is_empty() {
                     let lines = highlight_code(&entry.path, &tp.text, dark, 120);
                     return PreviewContent::Code {
@@ -464,6 +797,7 @@ pub fn render_preview_body(
     max_media_h: Option<f32>,
     img_hooks: Option<&PreviewImageHooks>,
     media_hooks: Option<&PreviewMediaHooks>,
+    extra_hooks: Option<&PreviewExtraHooks>,
     on_pdf_prev: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_pdf_next: Option<Box<dyn Fn(&mut Window, &mut App) + 'static>>,
     on_open_external: Option<Box<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
@@ -945,13 +1279,105 @@ pub fn render_preview_body(
                 })
                 .into_any_element()
         }
+        PreviewContent::Markdown {
+            doc,
+            images,
+            raw_text,
+            lines,
+            encoding,
+            truncated,
+        } => {
+            let txt_for_copy = raw_text.clone();
+            let p_clone = entry.path.clone();
+            let show_source = state.md_show_source;
+            let on_toggle_src = extra_hooks.and_then(|h| h.on_toggle_md_source.clone());
+
+            let header_bar = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(scaled_px(8.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(scaled_px(6.0))
+                        .child(
+                            div()
+                                .text_size(scaled_px(11.5))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child("Markdown 文档"),
+                        )
+                        .child(
+                            div()
+                                .text_size(scaled_px(11.0))
+                                .text_color(pal.text_subtle)
+                                .truncate()
+                                .child(if !images.is_empty() {
+                                    format!("{encoding} · {} 图{}", images.len(), if *truncated { " · 截取前段" } else { "" })
+                                } else if *truncated {
+                                    format!("{encoding} · 已截取前段")
+                                } else {
+                                    format!("{encoding} · {} 行", lines.len())
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(scaled_px(4.0))
+                        .when_some(on_toggle_src, |d, cb| {
+                            d.child(
+                                lumen_ui::icon_btn(
+                                    "pv-md-mode",
+                                    if show_source { "渲染视图" } else { "源码" },
+                                    show_source,
+                                    false,
+                                    pal,
+                                )
+                                .on_click(move |_, w, cx| cb(w, cx)),
+                            )
+                        })
+                        .child(
+                            lumen_ui::icon_btn("pv-copy-md", "复制", false, false, pal).on_click(
+                                move |_, _, _| {
+                                    let _ = lumen_platform::clipboard::copy_text_to_clipboard(
+                                        &txt_for_copy,
+                                    );
+                                },
+                            ),
+                        )
+                        .when_some(on_open_external, |d, cb| {
+                            d.child(
+                                lumen_ui::icon_btn("pv-open-md", "外部", false, false, pal)
+                                    .on_click(move |_, w, cx| cb(&p_clone, w, cx)),
+                            )
+                        }),
+                );
+
+            let body_el = if show_source {
+                render_code_lines_box(lines, *truncated, encoding, large, media_max_h, pal, false)
+            } else {
+                render_markdown_doc_box(doc, images, large, media_max_h, pal)
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(scaled_px(8.0))
+                .child(header_bar)
+                .child(body_el)
+                .into_any_element()
+        }
         PreviewContent::Code {
             encoding,
             truncated,
             lines,
             raw_text,
         } => {
-            let max_show = if large { 360 } else { 75 };
             let txt_for_copy = raw_text.clone();
             div()
                 .flex()
@@ -983,96 +1409,251 @@ pub fn render_preview_body(
                             ),
                         ),
                 )
-                .child(
+                .child(render_code_lines_box(lines, *truncated, encoding, large, media_max_h, pal, true))
+                .into_any_element()
+        }
+        PreviewContent::Archive { entries, images } => {
+            let file_cnt = entries.iter().filter(|e| !e.is_dir).count();
+            let dir_cnt = entries.iter().filter(|e| e.is_dir).count();
+            let total_uncomp: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+            let total_img_cnt = entries
+                .iter()
+                .filter(|e| !e.is_dir && is_previewable_archive_image(&e.full_path))
+                .count();
+            let p_open = entry.path.clone();
+            let p_extract = entry.path.clone();
+            let on_open_arch = extra_hooks.and_then(|h| h.on_open_archive.clone());
+            let on_extract_arch = extra_hooks.and_then(|h| h.on_extract_archive.clone());
+            let on_sel_img = extra_hooks.and_then(|h| h.on_select_archive_img.clone());
+
+            let summary = if total_uncomp > 0 {
+                format!(
+                    "{file_cnt} 个文件 · {dir_cnt} 个文件夹 · 解压约 {}",
+                    format_size(total_uncomp)
+                )
+            } else {
+                format!("{file_cnt} 个文件 · {dir_cnt} 个文件夹")
+            };
+
+            let gallery_el = if !images.is_empty() {
+                let sel_idx = state.archive_img_idx.min(images.len() - 1);
+                let focus_img = &images[sel_idx];
+                let hero_h = if large {
+                    (media_h_val * 0.56).clamp(240.0, 440.0)
+                } else {
+                    185.0
+                };
+                let strip = if images.len() > 1 {
+                    Some(
+                        div()
+                            .id("archive-img-strip")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .flex()
+                            .items_center()
+                            .gap(scaled_px(6.0))
+                            .py(scaled_px(2.0))
+                            .children(images.iter().enumerate().map(|(ii, item)| {
+                                let is_sel = ii == sel_idx;
+                                let cb = on_sel_img.clone();
+                                div()
+                                    .id(("arch-th", ii))
+                                    .w(scaled_px(48.0))
+                                    .h(scaled_px(48.0))
+                                    .flex_shrink_0()
+                                    .p(scaled_px(2.0))
+                                    .rounded(scaled_px(6.0))
+                                    .bg(if is_sel { pal.selection } else { pal.surface })
+                                    .border_1()
+                                    .border_color(if is_sel { pal.accent } else { pal.line })
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(pal.accent))
+                                    .when_some(cb, |d, cb| {
+                                        d.on_click(move |_, w, cx| cb(ii, w, cx))
+                                    })
+                                    .child(
+                                        img(gpui::ImageSource::Render(item.image.clone()))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .rounded(scaled_px(4.0)),
+                                    )
+                            })),
+                    )
+                } else {
+                    None
+                };
+
+                Some(
                     div()
-                        .id("code-preview-scroll")
                         .w_full()
-                        .max_h(media_max_h)
-                        .overflow_y_scroll()
                         .p(scaled_px(8.0))
-                        .rounded(scaled_px(6.0))
-                        .bg(pal.input_bg)
-                        .font_family(MONO_FONT)
-                        .text_size(scaled_px(12.0))
+                        .rounded(scaled_px(8.0))
+                        .bg(pal.surface)
+                        .border_1()
+                        .border_color(pal.line)
                         .flex()
                         .flex_col()
-                        .gap(scaled_px(2.0))
-                        .children(lines.iter().take(max_show).map(|line| {
+                        .gap(scaled_px(6.0))
+                        .child(
                             div()
                                 .flex()
-                                .items_start()
+                                .items_center()
+                                .justify_between()
                                 .gap(scaled_px(8.0))
                                 .child(
                                     div()
-                                        .w(scaled_px(30.0))
-                                        .flex_shrink_0()
-                                        .text_color(pal.text_subtle)
-                                        .child(format!("{:>3}", line.line_no)),
+                                        .text_size(scaled_px(11.5))
+                                        .font_weight(FW_SEMIBOLD)
+                                        .text_color(pal.accent)
+                                        .child(if total_img_cnt > images.len() {
+                                            format!("包内图片预览 ({}/{total_img_cnt})", sel_idx + 1)
+                                        } else {
+                                            format!("包内图片预览 ({}/{})", sel_idx + 1, images.len())
+                                        }),
                                 )
                                 .child(
                                     div()
-                                        .flex_1()
                                         .min_w_0()
-                                        .overflow_hidden()
+                                        .text_size(scaled_px(11.0))
+                                        .text_color(pal.text_subtle)
+                                        .truncate()
+                                        .child(if focus_img.size > 0 {
+                                            format!(
+                                                "{} · {}×{} · {}",
+                                                focus_img.full_path,
+                                                focus_img.width,
+                                                focus_img.height,
+                                                format_size(focus_img.size)
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} · {}×{}",
+                                                focus_img.full_path, focus_img.width, focus_img.height
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(preview_image_box(
+                            focus_img.image.clone(),
+                            scaled_px(hero_h),
+                            scaled_px(4.0),
+                            None,
+                            img_hooks.map(|h| (state, h, pal)),
+                        ))
+                        .when_some(strip, |d, s| d.child(s)),
+                )
+            } else {
+                None
+            };
+
+            let list_max_h = if images.is_empty() {
+                media_max_h
+            } else {
+                scaled_px(if large { 210.0 } else { 150.0 })
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(scaled_px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(scaled_px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(scaled_px(11.5))
+                                .text_color(pal.text_muted)
+                                .truncate()
+                                .child(summary),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(4.0))
+                                .when_some(on_open_arch, |d, cb| {
+                                    d.child(
+                                        lumen_ui::icon_btn("pv-enter-arch", "进入浏览", false, false, pal)
+                                            .on_click(move |_, w, cx| cb(&p_open, w, cx)),
+                                    )
+                                })
+                                .when_some(on_extract_arch, |d, cb| {
+                                    d.child(
+                                        lumen_ui::icon_btn("pv-ext-arch", "解压", false, false, pal)
+                                            .on_click(move |_, w, cx| cb(&p_extract, w, cx)),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(gallery_el, |d, g| d.child(g))
+                .child(
+                    div()
+                        .id("archive-preview-list")
+                        .max_h(list_max_h)
+                        .overflow_y_scroll()
+                        .rounded(scaled_px(6.0))
+                        .bg(pal.input_bg)
+                        .border_1()
+                        .border_color(pal.line)
+                        .p(scaled_px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(scaled_px(3.0))
+                        .children(entries.iter().take(240).map(|ae| {
+                            let icon = if ae.is_dir {
+                                "📁"
+                            } else if is_previewable_archive_image(&ae.full_path) {
+                                "🖼"
+                            } else {
+                                "📄"
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(scaled_px(8.0))
+                                .text_size(scaled_px(12.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
                                         .flex()
-                                        .flex_wrap()
-                                        .children(line.spans.iter().map(|sp| {
+                                        .items_center()
+                                        .gap(scaled_px(5.0))
+                                        .child(
                                             div()
-                                                .max_w_full()
-                                                .text_color(hex(sp.rgb))
-                                                .child(sp.text.clone())
-                                        })),
+                                                .flex_shrink_0()
+                                                .text_size(scaled_px(11.0))
+                                                .child(icon),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(pal.text)
+                                                .child(ae.full_path.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(pal.text_subtle)
+                                        .child(if ae.is_dir {
+                                            "文件夹".to_owned()
+                                        } else if ae.size > 0 {
+                                            format_size(ae.size)
+                                        } else {
+                                            "-".to_owned()
+                                        }),
                                 )
                         })),
                 )
                 .into_any_element()
         }
-        PreviewContent::Archive { entries } => div()
-            .flex()
-            .flex_col()
-            .gap(scaled_px(6.0))
-            .child(
-                div()
-                    .text_size(scaled_px(12.0))
-                    .text_color(pal.text_muted)
-                    .child(format!("压缩包内共 {} 个条目（双击可进入浏览）", entries.len())),
-            )
-            .child(
-                div()
-                    .id("archive-preview-list")
-                    .max_h(media_max_h)
-                    .overflow_y_scroll()
-                    .rounded(scaled_px(6.0))
-                    .bg(pal.input_bg)
-                    .p(scaled_px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(scaled_px(3.0))
-                    .children(entries.iter().take(60).map(|ae| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(scaled_px(12.0))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_color(pal.text)
-                                    .child(ae.full_path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(pal.text_subtle)
-                                    .child(if ae.is_dir {
-                                        "文件夹".to_owned()
-                                    } else {
-                                        format_size(ae.size)
-                                    }),
-                            )
-                    })),
-            )
-            .into_any_element(),
         PreviewContent::Folder {
             files,
             folders,
@@ -1207,4 +1788,506 @@ pub fn render_preview_body(
                 })),
         )
         .into_any_element()
+}
+
+fn render_code_lines_box(
+    lines: &[HighlightedLine],
+    _truncated: bool,
+    _encoding: &str,
+    large: bool,
+    max_h: gpui::Pixels,
+    pal: &ThemePalette,
+    show_all_cap: bool,
+) -> gpui::AnyElement {
+    let max_show = if large {
+        400
+    } else if show_all_cap {
+        120
+    } else {
+        180
+    };
+    div()
+        .id("code-preview-scroll")
+        .w_full()
+        .max_h(max_h)
+        .overflow_y_scroll()
+        .p(scaled_px(8.0))
+        .rounded(scaled_px(6.0))
+        .bg(pal.input_bg)
+        .border_1()
+        .border_color(pal.line)
+        .font_family(MONO_FONT)
+        .text_size(scaled_px(12.0))
+        .flex()
+        .flex_col()
+        .gap(scaled_px(2.0))
+        .children(lines.iter().take(max_show).map(|line| {
+            div()
+                .flex()
+                .items_start()
+                .min_h(scaled_px(17.0))
+                .gap(scaled_px(8.0))
+                .child(
+                    div()
+                        .w(scaled_px(30.0))
+                        .flex_shrink_0()
+                        .text_color(pal.text_subtle)
+                        .child(format!("{:>3}", line.line_no)),
+                )
+                .child(if line.spans.is_empty() {
+                    div().flex_1().child(" ").into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_wrap()
+                        .children(line.spans.iter().map(|sp| {
+                            div()
+                                .max_w_full()
+                                .text_color(hex(sp.rgb))
+                                .child(sp.text.clone())
+                        }))
+                        .into_any_element()
+                })
+        }))
+        .into_any_element()
+}
+
+fn render_md_inline(
+    spans: &[MdSpan],
+    font_size: f32,
+    base_weight: gpui::FontWeight,
+    base_color: gpui::Hsla,
+    pal: &ThemePalette,
+) -> gpui::AnyElement {
+    let has_inline_code = spans.iter().any(|s| s.code);
+    let all_bold = !spans.is_empty() && spans.iter().all(|s| s.bold);
+    let all_link = !spans.is_empty() && spans.iter().all(|s| s.is_link);
+    let all_strike = !spans.is_empty() && spans.iter().all(|s| s.strike);
+
+    if !has_inline_code && (spans.len() <= 1 || all_bold || all_link || all_strike) {
+        let mut combined = String::new();
+        for s in spans {
+            combined.push_str(&s.text);
+        }
+        return div()
+            .w_full()
+            .min_w_0()
+            .text_size(scaled_px(font_size))
+            .font_weight(if all_bold { gpui::FontWeight::BOLD } else { base_weight })
+            .text_color(if all_link {
+                pal.accent
+            } else if all_strike {
+                pal.text_subtle
+            } else {
+                base_color
+            })
+            .line_height(scaled_px((font_size * 1.55).max(19.0)))
+            .child(combined)
+            .into_any_element();
+    }
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .gap_x(scaled_px(2.0))
+        .gap_y(scaled_px(2.0))
+        .children(spans.iter().map(|sp| {
+            if sp.code {
+                div()
+                    .px(scaled_px(5.0))
+                    .py(scaled_px(1.0))
+                    .rounded(scaled_px(4.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.line)
+                    .font_family(MONO_FONT)
+                    .text_size(scaled_px((font_size - 1.0).max(11.0)))
+                    .text_color(pal.accent)
+                    .child(sp.text.clone())
+                    .into_any_element()
+            } else {
+                div()
+                    .max_w_full()
+                    .text_size(scaled_px(font_size))
+                    .font_weight(if sp.bold { FW_SEMIBOLD } else { base_weight })
+                    .text_color(if sp.is_link {
+                        pal.accent
+                    } else if sp.strike {
+                        pal.text_subtle
+                    } else {
+                        base_color
+                    })
+                    .line_height(scaled_px((font_size * 1.55).max(19.0)))
+                    .child(sp.text.clone())
+                    .into_any_element()
+            }
+        }))
+        .into_any_element()
+}
+
+fn render_markdown_doc_box(
+    doc: &MdDocument,
+    images: &HashMap<String, MdImageAsset>,
+    large: bool,
+    max_h: gpui::Pixels,
+    pal: &ThemePalette,
+) -> gpui::AnyElement {
+    let max_blocks = if large { 360 } else { 160 };
+    let img_max_h = if large { 360.0 } else { 210.0 };
+
+    if doc.blocks.is_empty() {
+        return div()
+            .w_full()
+            .p(scaled_px(12.0))
+            .rounded(scaled_px(8.0))
+            .bg(pal.input_bg)
+            .border_1()
+            .border_color(pal.line)
+            .text_size(scaled_px(12.0))
+            .text_color(pal.text_subtle)
+            .child("（空白 Markdown 文档）")
+            .into_any_element();
+    }
+
+    div()
+        .id("md-preview-scroll")
+        .w_full()
+        .max_h(max_h)
+        .overflow_y_scroll()
+        .p(scaled_px(if large { 14.0 } else { 10.0 }))
+        .rounded(scaled_px(8.0))
+        .bg(pal.input_bg)
+        .border_1()
+        .border_color(pal.line)
+        .flex()
+        .flex_col()
+        .gap(scaled_px(if large { 10.0 } else { 8.0 }))
+        .children(doc.blocks.iter().take(max_blocks).map(|blk| match blk {
+            MdBlock::Heading { level, spans } => {
+                let (sz, wt) = match level {
+                    1 => (if large { 19.0 } else { 16.0 }, gpui::FontWeight::BOLD),
+                    2 => (if large { 16.5 } else { 14.5 }, gpui::FontWeight::BOLD),
+                    3 => (if large { 14.5 } else { 13.5 }, FW_SEMIBOLD),
+                    _ => (13.0, FW_SEMIBOLD),
+                };
+                div()
+                    .w_full()
+                    .pt(scaled_px(if *level <= 2 { 4.0 } else { 2.0 }))
+                    .when(*level == 1, |d| d.pb(scaled_px(4.0)).border_b_1().border_color(pal.line))
+                    .child(render_md_inline(spans, sz, wt, pal.text, pal))
+                    .into_any_element()
+            }
+            MdBlock::Paragraph(spans) => div()
+                .w_full()
+                .child(render_md_inline(spans, 12.5, FW_MEDIUM, pal.text, pal))
+                .into_any_element(),
+            MdBlock::ListItem {
+                ordered,
+                index,
+                depth,
+                checked,
+                spans,
+            } => {
+                let marker = match checked {
+                    Some(true) => "☑".to_owned(),
+                    Some(false) => "☐".to_owned(),
+                    None if *ordered => format!("{index}."),
+                    None => "•".to_owned(),
+                };
+                let indent = (*depth).min(4) as f32 * 14.0;
+                div()
+                    .w_full()
+                    .pl(scaled_px(indent))
+                    .flex()
+                    .items_start()
+                    .gap(scaled_px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(scaled_px(1.0))
+                            .text_size(scaled_px(12.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(if matches!(checked, Some(true)) {
+                                pal.accent
+                            } else {
+                                pal.text_subtle
+                            })
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(render_md_inline(spans, 12.5, FW_MEDIUM, pal.text, pal)),
+                    )
+                    .into_any_element()
+            }
+            MdBlock::BlockQuote(spans) => div()
+                .w_full()
+                .pl(scaled_px(10.0))
+                .py(scaled_px(4.0))
+                .border_l_2()
+                .border_color(pal.accent)
+                .bg(pal.surface)
+                .rounded_r(scaled_px(4.0))
+                .child(render_md_inline(spans, 12.0, FW_MEDIUM, pal.text_muted, pal))
+                .into_any_element(),
+            MdBlock::CodeBlock { lang, code } => div()
+                .w_full()
+                .p(scaled_px(8.0))
+                .rounded(scaled_px(6.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.line)
+                .flex()
+                .flex_col()
+                .gap(scaled_px(4.0))
+                .when(!lang.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(scaled_px(10.5))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text_subtle)
+                            .child(lang.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .font_family(MONO_FONT)
+                        .text_size(scaled_px(11.5))
+                        .line_height(scaled_px(17.0))
+                        .text_color(pal.text)
+                        .child(code.clone()),
+                )
+                .into_any_element(),
+            MdBlock::Table { headers, rows } => div()
+                .w_full()
+                .rounded(scaled_px(6.0))
+                .border_1()
+                .border_color(pal.line)
+                .bg(pal.surface)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .when(!headers.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .px(scaled_px(8.0))
+                            .py(scaled_px(5.0))
+                            .bg(pal.wash)
+                            .border_b_1()
+                            .border_color(pal.line)
+                            .flex()
+                            .gap(scaled_px(8.0))
+                            .children(headers.iter().map(|h| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(scaled_px(11.5))
+                                    .font_weight(FW_SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(h.clone())
+                            })),
+                    )
+                })
+                .children(rows.iter().take(40).map(|row| {
+                    div()
+                        .w_full()
+                        .px(scaled_px(8.0))
+                        .py(scaled_px(4.0))
+                        .border_b_1()
+                        .border_color(pal.line)
+                        .flex()
+                        .gap(scaled_px(8.0))
+                        .children(row.iter().map(|cell| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(scaled_px(11.5))
+                                .text_color(pal.text_muted)
+                                .child(cell.clone())
+                        }))
+                }))
+                .into_any_element(),
+            MdBlock::Image { alt, url } => {
+                if let Some(asset) = images.get(url) {
+                    let cap = if alt.trim().is_empty() {
+                        format!("{}×{}", asset.width, asset.height)
+                    } else {
+                        format!("{alt} · {}×{}", asset.width, asset.height)
+                    };
+                    div()
+                        .w_full()
+                        .p(scaled_px(6.0))
+                        .rounded(scaled_px(8.0))
+                        .bg(pal.surface)
+                        .border_1()
+                        .border_color(pal.line)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(scaled_px(4.0))
+                        .child(
+                            img(gpui::ImageSource::Render(asset.image.clone()))
+                                .w_full()
+                                .max_h(scaled_px(img_max_h))
+                                .object_fit(ObjectFit::Contain)
+                                .rounded(scaled_px(6.0)),
+                        )
+                        .child(
+                            div()
+                                .text_size(scaled_px(11.0))
+                                .text_color(pal.text_subtle)
+                                .truncate()
+                                .child(cap),
+                        )
+                        .into_any_element()
+                } else {
+                    let label = if url.starts_with("http://") || url.starts_with("https://") {
+                        format!("🌐 网络图片（已禁用远程加载）：{url}")
+                    } else if alt.trim().is_empty() {
+                        format!("🖼 未找到图片：{url}")
+                    } else {
+                        format!("🖼 {alt}（未找到：{url}）")
+                    };
+                    div()
+                        .w_full()
+                        .px(scaled_px(8.0))
+                        .py(scaled_px(6.0))
+                        .rounded(scaled_px(6.0))
+                        .bg(pal.surface)
+                        .border_1()
+                        .border_color(pal.line)
+                        .text_size(scaled_px(11.5))
+                        .text_color(pal.text_subtle)
+                        .child(label)
+                        .into_any_element()
+                }
+            }
+            MdBlock::Rule => div()
+                .w_full()
+                .h(scaled_px(1.0))
+                .my(scaled_px(2.0))
+                .bg(pal.line)
+                .into_any_element(),
+        }))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let mut img = image::RgbaImage::new(w, h);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([20, 140, 240, 255]);
+        }
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn mk_file_entry(path: PathBuf, ext: &str, cat: FileCategory) -> Entry {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Entry {
+            name: Arc::from(name),
+            display_name: None,
+            ext: Arc::from(ext),
+            path,
+            kind: lumen_core::EntryKind::File,
+            category: cat,
+            size,
+            modified_ms: 0,
+            created_ms: 0,
+            attrs: 0,
+            media: None,
+            computed_dir_size: None,
+        }
+    }
+
+    #[test]
+    fn previews_markdown_with_sibling_image_and_archive_with_images() {
+        let tmp = TempDir::new().unwrap();
+        let assets = tmp.path().join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let png = sample_png_bytes(64, 48);
+        std::fs::write(assets.join("preview.png"), &png).unwrap();
+
+        let md_path = tmp.path().join("说明.md");
+        std::fs::write(
+            &md_path,
+            "# 标题\n\n正文内容\n\n![效果图](assets/preview.png)\n",
+        )
+        .unwrap();
+
+        let md_entry = mk_file_entry(md_path, "md", FileCategory::Document);
+        let cancel = AtomicBool::new(false);
+        let md_pv = load_preview_sync(&md_entry, 0, false, 1024, &cancel, None);
+        match md_pv {
+            PreviewContent::Markdown { doc, images, .. } => {
+                assert_eq!(doc.image_urls, vec!["assets/preview.png".to_owned()]);
+                let asset = images.get("assets/preview.png").expect("md local image loaded");
+                assert_eq!((asset.width, asset.height), (64, 48));
+            }
+            other => panic!("expected Markdown preview, got {other:?}"),
+        }
+
+        let pkg_dir = tmp.path().join("pkg");
+        std::fs::create_dir_all(pkg_dir.join("docs")).unwrap();
+        std::fs::create_dir_all(pkg_dir.join("imgs")).unwrap();
+        std::fs::write(
+            pkg_dir.join("docs/README.md"),
+            b"# Inside\n\n![pic](../imgs/shot.png)\n",
+        )
+        .unwrap();
+        std::fs::write(pkg_dir.join("imgs/shot.png"), &png).unwrap();
+
+        let zip_path = tmp.path().join("bundle.zip");
+        lumen_formats::archive::create_zip_archive(&[pkg_dir], &zip_path, &cancel).unwrap();
+
+        let zip_entry = mk_file_entry(zip_path.clone(), "zip", FileCategory::Archive);
+        let zip_pv = load_preview_sync(&zip_entry, 0, false, 1024, &cancel, None);
+        match zip_pv {
+            PreviewContent::Archive { entries, images } => {
+                assert!(entries.len() >= 2);
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].full_path, "pkg/imgs/shot.png");
+                assert_eq!((images[0].width, images[0].height), (64, 48));
+            }
+            other => panic!("expected Archive preview, got {other:?}"),
+        }
+
+        // Also test previewing the Markdown file & its sibling relative image INSIDE the ZIP
+        let inner_md = mk_file_entry(
+            zip_path.join("pkg/docs/README.md"),
+            "md",
+            FileCategory::Document,
+        );
+        let inner_src = (zip_path, "pkg/docs/README.md".to_owned());
+        let inner_pv = load_preview_sync(&inner_md, 0, false, 1024, &cancel, Some(&inner_src));
+        match inner_pv {
+            PreviewContent::Markdown { images, .. } => {
+                let asset = images.get("../imgs/shot.png").expect("in-zip md image loaded");
+                assert_eq!((asset.width, asset.height), (64, 48));
+            }
+            other => panic!("expected in-archive Markdown preview, got {other:?}"),
+        }
+    }
 }

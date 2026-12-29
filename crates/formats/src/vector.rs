@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -26,34 +25,33 @@ fn shared_fontdb() -> Arc<usvg::fontdb::Database> {
     .clone()
 }
 
-/// Renders `.svg` or `.svgz` into premultiplied 32bpp BGRA pixels scaled to fit `max_px`.
-pub fn render_svg_to_bgra(path: &Path, max_px: u32) -> Option<RenderedSvg> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > 24 * 1024 * 1024 {
+/// Renders `.svg` or `.svgz` bytes into premultiplied 32bpp BGRA pixels scaled to fit `max_px`.
+pub fn render_svg_bytes_to_bgra(
+    raw: &[u8],
+    is_svgz: bool,
+    resources_dir: Option<&Path>,
+    max_px: u32,
+) -> Option<RenderedSvg> {
+    if raw.len() > 24 * 1024 * 1024 {
         return None;
     }
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let raw_bytes: Vec<u8> = if ext == "svgz" {
-        let f = File::open(path).ok()?;
-        let gz = GzDecoder::new(f);
+    let decoded_storage: Vec<u8>;
+    let svg_bytes: &[u8] = if is_svgz {
+        let gz = GzDecoder::new(raw);
         let mut buf = Vec::new();
         gz.take(24 * 1024 * 1024).read_to_end(&mut buf).ok()?;
-        buf
+        decoded_storage = buf;
+        &decoded_storage
     } else {
-        std::fs::read(path).ok()?
+        raw
     };
 
     let mut opt = usvg::Options::default();
-    opt.resources_dir = path.parent().map(|p| p.to_path_buf());
+    opt.resources_dir = resources_dir.map(|p| p.to_path_buf());
     opt.fontdb = shared_fontdb();
 
-    let tree = usvg::Tree::from_data(&raw_bytes, &opt).ok()?;
+    let tree = usvg::Tree::from_data(svg_bytes, &opt).ok()?;
     let sz = tree.size();
     let base_w = sz.width().max(1.0);
     let base_h = sz.height().max(1.0);
@@ -79,6 +77,23 @@ pub fn render_svg_to_bgra(path: &Path, max_px: u32) -> Option<RenderedSvg> {
         height: out_h,
         bgra,
     })
+}
+
+/// Renders `.svg` or `.svgz` into premultiplied 32bpp BGRA pixels scaled to fit `max_px`.
+pub fn render_svg_to_bgra(path: &Path, max_px: u32) -> Option<RenderedSvg> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 24 * 1024 * 1024 {
+        return None;
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let raw_bytes = std::fs::read(path).ok()?;
+    render_svg_bytes_to_bgra(&raw_bytes, ext == "svgz", path.parent(), max_px)
 }
 
 #[cfg(test)]

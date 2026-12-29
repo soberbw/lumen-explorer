@@ -116,6 +116,7 @@ pub fn render_active_dialog(
             let ql_h = ((vp_h / scale_f) * 0.66).clamp(400.0, 860.0);
             let preview_hooks = win.preview_hooks("ql-img-box", cx);
             let media_hooks = win.preview_media_hooks(cx);
+            let extra_hooks = win.preview_extra_hooks(cx);
             let preview_el = render_preview_body(
                 &win.preview,
                 pal,
@@ -123,6 +124,7 @@ pub fn render_active_dialog(
                 Some(ql_h),
                 Some(&preview_hooks),
                 Some(&media_hooks),
+                Some(&extra_hooks),
                 Some(pdf_prev),
                 Some(pdf_next),
                 Some(open_ext),

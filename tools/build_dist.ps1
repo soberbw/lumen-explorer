@@ -2,9 +2,12 @@
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $Root
 
-$ReleaseExe = Join-Path $Root 'target\release\lumen.exe'
-if (-not (Test-Path $ReleaseExe)) {
-    throw "Release binary not found at $ReleaseExe. Run: cargo build --release -p lumen-app --offline"
+$ReleaseExe = @(
+    (Join-Path $Root 'target-dist\release\lumen.exe'),
+    (Join-Path $Root 'target\release\lumen.exe')
+) | Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending | Select-Object -First 1
+if (-not $ReleaseExe) {
+    throw "Release binary not found. Run: cargo build --release -p lumen-app --offline"
 }
 
 $DistDir = Join-Path $Root 'dist'
@@ -21,7 +24,7 @@ Copy-Item $ReleaseExe (Join-Path $PortableDir 'lumen.exe')
 Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $PortableDir 'LICENSE.txt')
 Set-Content -Path (Join-Path $PortableDir 'portable.flag') -Value '' -Encoding ASCII
 Set-Content -Path (Join-Path $PortableDir 'README.txt') -Encoding UTF8 -Value @"
-Lumen 文件资源管理器 v0.2.8 (绿色便携版)
+Lumen 文件资源管理器 v0.2.9 (绿色便携版)
 
 使用方法：
 1. 直接双击运行 lumen.exe 即可。

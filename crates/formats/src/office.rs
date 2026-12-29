@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 use zip::ZipArchive;
@@ -49,14 +49,14 @@ fn decode_xml_entities(s: &str) -> String {
     out
 }
 
-fn read_zip_text(zip: &mut ZipArchive<File>, name: &str, max_bytes: usize) -> Option<String> {
+fn read_zip_text<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, max_bytes: usize) -> Option<String> {
     let entry = zip.by_name(name).ok()?;
     let mut buf = String::new();
     entry.take(max_bytes as u64).read_to_string(&mut buf).ok()?;
     Some(buf)
 }
 
-fn read_zip_bytes(zip: &mut ZipArchive<File>, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
+fn read_zip_bytes<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
     let entry = zip.by_name(name).ok()?;
     let mut buf = Vec::new();
     entry.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
@@ -108,7 +108,7 @@ fn extract_tag_text_paragraphs(xml: &str, para_tags: &[&str], tab_tags: &[&str])
         .join("\n")
 }
 
-fn extract_docx(zip: &mut ZipArchive<File>) -> Option<DocumentPreview> {
+fn extract_docx<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<DocumentPreview> {
     let thumb = read_zip_bytes(zip, "docProps/thumbnail.jpeg", 2 * 1024 * 1024);
     let xml = read_zip_text(zip, "word/document.xml", 4 * 1024 * 1024)?;
     let text = extract_tag_text_paragraphs(&xml, &["/w:p", "/w:tr"], &["w:tab", "/w:tc"]);
@@ -138,7 +138,7 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
     strings
 }
 
-fn extract_xlsx(zip: &mut ZipArchive<File>) -> Option<DocumentPreview> {
+fn extract_xlsx<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<DocumentPreview> {
     let thumb = read_zip_bytes(zip, "docProps/thumbnail.jpeg", 2 * 1024 * 1024);
     let shared = read_zip_text(zip, "xl/sharedStrings.xml", 4 * 1024 * 1024)
         .map(|x| parse_shared_strings(&x))
@@ -233,7 +233,7 @@ fn extract_xlsx(zip: &mut ZipArchive<File>) -> Option<DocumentPreview> {
     })
 }
 
-fn extract_pptx(zip: &mut ZipArchive<File>) -> Option<DocumentPreview> {
+fn extract_pptx<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<DocumentPreview> {
     let thumb = read_zip_bytes(zip, "docProps/thumbnail.jpeg", 2 * 1024 * 1024);
     let mut slide_names: Vec<(u32, String)> = Vec::new();
     for i in 0..zip.len() {
@@ -276,7 +276,7 @@ fn extract_pptx(zip: &mut ZipArchive<File>) -> Option<DocumentPreview> {
     })
 }
 
-fn extract_opendoc_or_epub(zip: &mut ZipArchive<File>, ext: &str) -> Option<DocumentPreview> {
+fn extract_opendoc_or_epub<R: Read + Seek>(zip: &mut ZipArchive<R>, ext: &str) -> Option<DocumentPreview> {
     if matches!(ext, "odt" | "ods" | "odp") {
         let thumb = read_zip_bytes(zip, "Thumbnails/thumbnail.png", 2 * 1024 * 1024);
         let xml = read_zip_text(zip, "content.xml", 4 * 1024 * 1024)?;
@@ -447,7 +447,7 @@ fn extract_rtf_text(raw: &[u8]) -> String {
         .join("\n")
 }
 
-/// Extracts readable structured preview text (and optional embedded thumbnail) for Office, EPUB, RTF, and CSV documents.
+/// Extracts readable structured preview text from a disk path.
 pub fn extract_document_preview(path: &Path) -> Option<DocumentPreview> {
     let ext = path
         .extension()
@@ -468,7 +468,54 @@ pub fn extract_document_preview(path: &Path) -> Option<DocumentPreview> {
 
     if ext == "rtf" {
         let raw = std::fs::read(path).ok()?;
-        let text = extract_rtf_text(&raw);
+        return extract_document_preview_from_bytes("rtf", &raw);
+    }
+
+    if ext == "csv" || ext == "tsv" {
+        let tp = crate::text::read_text_preview(path, 64 * 1024).ok()?;
+        if !tp.is_binary {
+            return format_csv_preview(&ext, &tp.text);
+        }
+    }
+
+    None
+}
+
+fn format_csv_preview(ext: &str, text: &str) -> Option<DocumentPreview> {
+    let sep = if ext == "tsv" { '\t' } else { ',' };
+    let formatted = text
+        .lines()
+        .take(200)
+        .map(|line| {
+            line.split(sep)
+                .map(|c| c.trim().trim_matches('"'))
+                .collect::<Vec<_>>()
+                .join("  |  ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(DocumentPreview {
+        kind_label: if ext == "tsv" { "TSV 表格".into() } else { "CSV 表格".into() },
+        text: formatted,
+        thumbnail_jpeg: None,
+    })
+}
+
+/// Extracts readable structured preview text from in-memory file bytes (e.g., archive entries).
+pub fn extract_document_preview_from_bytes(ext: &str, raw: &[u8]) -> Option<DocumentPreview> {
+    let ext = ext.to_ascii_lowercase();
+    if matches!(ext.as_str(), "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub") {
+        let mut zip = ZipArchive::new(Cursor::new(raw)).ok()?;
+        return match ext.as_str() {
+            "docx" | "docm" => extract_docx(&mut zip),
+            "xlsx" | "xlsm" => extract_xlsx(&mut zip),
+            "pptx" | "pptm" => extract_pptx(&mut zip),
+            _ => extract_opendoc_or_epub(&mut zip, &ext),
+        };
+    }
+
+    if ext == "rtf" {
+        let text = extract_rtf_text(raw);
         if !text.is_empty() {
             return Some(DocumentPreview {
                 kind_label: "RTF 富文本文档".into(),
@@ -479,26 +526,9 @@ pub fn extract_document_preview(path: &Path) -> Option<DocumentPreview> {
     }
 
     if ext == "csv" || ext == "tsv" {
-        let tp = crate::text::read_text_preview(path, 64 * 1024).ok()?;
-        if !tp.is_binary {
-            let sep = if ext == "tsv" { '\t' } else { ',' };
-            let formatted = tp
-                .text
-                .lines()
-                .take(200)
-                .map(|line| {
-                    line.split(sep)
-                        .map(|c| c.trim().trim_matches('"'))
-                        .collect::<Vec<_>>()
-                        .join("  |  ")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Some(DocumentPreview {
-                kind_label: if ext == "tsv" { "TSV 表格".into() } else { "CSV 表格".into() },
-                text: formatted,
-                thumbnail_jpeg: None,
-            });
+        let (_, text, is_binary) = crate::text::decode_text_bytes(raw);
+        if !is_binary {
+            return format_csv_preview(&ext, &text);
         }
     }
 

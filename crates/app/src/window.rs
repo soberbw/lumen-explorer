@@ -39,7 +39,8 @@ use lumen_platform::shell::{
 };
 use lumen_platform::thumbs::{
     extract_shell_icon, load_cloud_cached_thumbnail, load_cloud_thumbnail, load_preview_image,
-    load_thumbnail_bgra, read_media_metadata, read_media_metadata_safe,
+    load_preview_image_from_bytes, load_thumbnail_bgra, read_media_metadata,
+    read_media_metadata_safe,
 };
 use lumen_platform::transfer::{
     ConflictAction, TransferControl, TransferOp, build_transfer_plan, detect_conflicts,
@@ -61,8 +62,8 @@ use crate::commands::CommandId;
 use crate::dialog_views::render_active_dialog;
 use crate::dialogs::{DialogInputs, DialogKind, compute_treemap_rects, recompute_batch_rename};
 use crate::preview::{
-    PreviewContent, PreviewImageHooks, PreviewMediaHooks, PreviewMediaState, PreviewState,
-    load_preview_sync, render_preview_body,
+    PreviewContent, PreviewExtraHooks, PreviewImageHooks, PreviewMediaHooks, PreviewMediaState,
+    PreviewState, load_preview_sync, render_preview_body,
 };
 use crate::settings::AppSettings;
 use crate::state::{
@@ -1047,7 +1048,7 @@ impl LumenWindow {
                 cx.spawn(async move |weak, cx| {
                     let res = cx
                         .background_executor()
-                        .spawn(async move { lumen_formats::archive::list_archive_entries(&archive_path) })
+                        .spawn(async move { lumen_platform::archive_cli::list_archive_smart(&archive_path) })
                         .await;
                     let _ = weak.update(cx, |this, cx| {
                         let Some(t_idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
@@ -1577,9 +1578,14 @@ impl LumenWindow {
 
         let ext = entry.ext.to_ascii_lowercase();
         let nl = entry.name.to_ascii_lowercase();
-        if matches!(ext.as_str(), "zip" | "7z" | "tar")
-            || nl.ends_with(".tar.gz")
+        if matches!(
+            ext.as_str(),
+            "zip" | "7z" | "tar" | "rar" | "cab" | "iso"
+        ) || nl.ends_with(".tar.gz")
             || nl.ends_with(".tgz")
+            || nl.ends_with(".tar.xz")
+            || nl.ends_with(".tar.bz2")
+            || nl.ends_with(".tar.zst")
         {
             self.navigate_active(
                 Location::Archive {
@@ -1842,9 +1848,25 @@ impl LumenWindow {
             self.preview.img_pan = (0.0, 0.0);
             self.preview.detail_requested = false;
             self.preview.loaded_max_px = 0;
+            self.preview.md_show_source = false;
+            self.preview.archive_img_idx = 0;
             self.preview_pan_drag = None;
         }
-        self.sync_active_media_for_target(target.as_ref(), cx);
+        let archive_source = match &self.active_pane().location {
+            Location::Archive { archive_path, .. } => target.as_ref().and_then(|t| {
+                t.path
+                    .strip_prefix(archive_path)
+                    .ok()
+                    .map(|rel| (archive_path.clone(), rel.to_string_lossy().replace('\\', "/")))
+            }),
+            _ => None,
+        };
+        let target_for_media = if archive_source.is_some() {
+            None
+        } else {
+            target.as_ref()
+        };
+        self.sync_active_media_for_target(target_for_media, cx);
 
         let Some(entry) = target else {
             self.preview.content = PreviewContent::Empty;
@@ -1852,7 +1874,7 @@ impl LumenWindow {
             return;
         };
 
-        if entry.category == FileCategory::Image && pdf_page == 0 {
+        if entry.category == FileCategory::Image && pdf_page == 0 && archive_source.is_none() {
             if let Some(cached) = self.services.preview_cache.get_best(
                 &entry.path,
                 entry.modified_ms,
@@ -1898,13 +1920,15 @@ impl LumenWindow {
         let max_px = BASE_PREVIEW_PX;
         let entry_path = entry.path.clone();
         let entry_mtime = entry.modified_ms;
-        let is_img = entry.category == FileCategory::Image && pdf_page == 0;
+        let is_img = entry.category == FileCategory::Image && pdf_page == 0 && archive_source.is_none();
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
             let content = cx
                 .background_executor()
-                .spawn(async move { load_preview_sync(&entry, pdf_page, dark, max_px, &cancel) })
+                .spawn(async move {
+                    load_preview_sync(&entry, pdf_page, dark, max_px, &cancel, archive_source.as_ref())
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if is_img {
@@ -2146,6 +2170,32 @@ impl LumenWindow {
         if entry.is_dir() || (is_cloud && !is_media) {
             return;
         }
+        let archive_rel: Option<(PathBuf, String, String)> = {
+            let tab = self.active_tab_ref();
+            let mut found = None;
+            for loc in [
+                Some(&tab.left.location),
+                tab.right.as_ref().map(|r| &r.location),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Location::Archive { archive_path, .. } = loc {
+                    if let Ok(rel) = entry.path.strip_prefix(archive_path) {
+                        found = Some((
+                            archive_path.clone(),
+                            rel.to_string_lossy().replace('\\', "/"),
+                            entry.ext.to_ascii_lowercase(),
+                        ));
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        if archive_rel.is_some() && entry.category != FileCategory::Image {
+            return;
+        }
         if self.services.thumbs.get(&entry.path).is_some()
             || self.services.thumbs.pending.contains(&entry.path)
         {
@@ -2158,13 +2208,34 @@ impl LumenWindow {
         self.services.thumbs.pending.insert(entry.path.clone());
         let p = entry.path.clone();
         let p_bg = p.clone();
-        let probe_media = matches!(
-            entry.category,
-            FileCategory::Image | FileCategory::Video | FileCategory::Audio
-        ) && entry.media.is_none()
+        let probe_media = archive_rel.is_none()
+            && matches!(
+                entry.category,
+                FileCategory::Image | FileCategory::Video | FileCategory::Audio
+            )
+            && entry.media.is_none()
             && !self.services.media_cache.contains_key(&entry.path);
         cx.spawn(async move |weak, cx| {
-            let (decoded, meta) = if is_cloud {
+            let (decoded, meta) = if let Some((ap, inner, ext)) = archive_rel {
+                cx.background_executor()
+                    .spawn(async move {
+                        let bmp = lumen_platform::archive_cli::read_archive_entry_bytes_smart(
+                            &ap,
+                            &inner,
+                            16 * 1024 * 1024,
+                        )
+                        .ok()
+                        .and_then(|bytes| load_preview_image_from_bytes(&ext, &bytes, target_px));
+                        let meta = bmp.as_ref().map(|b| lumen_core::MediaMeta {
+                            width: b.orig_width,
+                            height: b.orig_height,
+                            duration_ms: 0,
+                            fps_milli: 0,
+                        });
+                        (bmp.map(DecodedThumb::Bgra), meta)
+                    })
+                    .await
+            } else if is_cloud {
                 let (tx, rx) = flume::bounded(1);
                 let _ = std::thread::Builder::new()
                     .name("lumen-cloud-thumb".into())
@@ -4877,6 +4948,80 @@ impl LumenWindow {
         }
     }
 
+    pub fn preview_extra_hooks(&self, cx: &Context<Self>) -> PreviewExtraHooks {
+        let ent1 = cx.entity().clone();
+        let ent2 = cx.entity().clone();
+        let ent3 = cx.entity().clone();
+        let ent4 = cx.entity().clone();
+        PreviewExtraHooks {
+            on_toggle_md_source: Some(std::rc::Rc::new(move |_w, cx| {
+                ent1.update(cx, |this, cx| {
+                    this.preview.md_show_source = !this.preview.md_show_source;
+                    cx.notify();
+                });
+            })),
+            on_select_archive_img: Some(std::rc::Rc::new(move |idx, _w, cx| {
+                ent2.update(cx, |this, cx| {
+                    this.preview.archive_img_idx = idx;
+                    this.preview.img_zoom = 1.0;
+                    this.preview.img_pan = (0.0, 0.0);
+                    cx.notify();
+                });
+            })),
+            on_open_archive: Some(std::rc::Rc::new(move |p, _w, cx| {
+                let ap = p.to_path_buf();
+                ent3.update(cx, |this, cx| {
+                    if matches!(this.dialog, Some(crate::dialogs::DialogKind::QuickLook)) {
+                        this.dialog = None;
+                        this.stop_active_media(cx);
+                    }
+                    this.navigate_active(
+                        Location::Archive {
+                            archive_path: ap,
+                            inner_dir: String::new(),
+                        },
+                        true,
+                        cx,
+                    );
+                });
+            })),
+            on_extract_archive: Some(std::rc::Rc::new(move |p, window, cx| {
+                let p = p.to_path_buf();
+                ent4.update(cx, |this, cx| {
+                    let Some(parent) = p.parent().map(PathBuf::from) else {
+                        return;
+                    };
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let stem = lumen_core::rename::split_stem_ext(&name, false).0.to_owned();
+                    let dest = parent.join(stem);
+                    let tab_idx = this.active_tab;
+                    let side = this.active_tab_ref().active_side;
+                    this.push_toast("正在后台解压…", cx);
+                    let _ = window;
+                    cx.spawn(async move |weak, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                lumen_formats::archive::extract_archive(&p, &dest, &AtomicBool::new(false))
+                            })
+                            .await;
+                        let _ = weak.update(cx, |this, cx| match res {
+                            Ok(n) => {
+                                this.reload_pane(tab_idx, side, cx);
+                                this.push_toast(format!("已解压 {n} 个文件"), cx);
+                            }
+                            Err(e) => this.push_error(format!("解压失败：{e}"), cx),
+                        });
+                    })
+                    .detach();
+                });
+            })),
+        }
+    }
+
     pub fn preview_hooks(&self, box_id: &'static str, cx: &Context<Self>) -> PreviewImageHooks {
         let ent1 = cx.entity().clone();
         let ent2 = cx.entity().clone();
@@ -4940,7 +5085,9 @@ impl LumenWindow {
     ) {
         if !matches!(
             self.preview.content,
-            PreviewContent::Image { .. } | PreviewContent::Pdf { .. }
+            PreviewContent::Image { .. }
+                | PreviewContent::Pdf { .. }
+                | PreviewContent::Archive { .. }
         ) {
             return;
         }
@@ -7394,6 +7541,7 @@ impl LumenWindow {
         let gal_is_image = hero_matches && matches!(self.preview.content, PreviewContent::Image { .. });
         let gal_hooks = self.preview_hooks("gal-img-box", cx);
         let gal_media = self.preview_media_hooks(cx);
+        let gal_extra = self.preview_extra_hooks(cx);
         let preview_stage = if hero_matches && !hero_loading_with_thumb {
             render_preview_body(
                 &self.preview,
@@ -7402,6 +7550,7 @@ impl LumenWindow {
                 Some(gal_h),
                 Some(&gal_hooks),
                 Some(&gal_media),
+                Some(&gal_extra),
                 Some(pdf_prev),
                 Some(pdf_next),
                 Some(open_ext),
@@ -8730,6 +8879,7 @@ impl gpui::Render for LumenWindow {
             let (pdf_prev, pdf_next, open_ext) = self.preview_callbacks(cx);
             let side_hooks = self.preview_hooks("side-img-box", cx);
             let side_media = self.preview_media_hooks(cx);
+            let side_extra = self.preview_extra_hooks(cx);
 
             let shelf_items = self.services.shelf.clone();
             let cur_dir = self.active_pane().location.as_path().cloned();
@@ -9022,6 +9172,7 @@ impl gpui::Render for LumenWindow {
                                     Some(media_h_hint),
                                     Some(&side_hooks),
                                     Some(&side_media),
+                                    Some(&side_extra),
                                     Some(pdf_prev),
                                     Some(pdf_next),
                                     Some(open_ext),

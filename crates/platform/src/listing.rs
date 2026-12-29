@@ -8,11 +8,11 @@ use lumen_core::format::filetime_to_unix_ms;
 use lumen_core::{attrs, Entry, EntryKind};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
-    ERROR_NOT_READY, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, GetLastError,
+    ERROR_NOT_READY, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, GetLastError, NO_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
-    FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    FindFirstFileExW, FindNextFileW, GetCompressedFileSizeW, INVALID_FILE_SIZE, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
@@ -278,6 +278,27 @@ pub fn list_dir_all(dir: &Path) -> Result<Vec<Entry>, ListError> {
     let mut all = Vec::new();
     list_dir_batched(dir, 2048, &|| false, &mut |chunk| all.extend(chunk))?;
     Ok(all)
+}
+
+/// Checks whether a cloud-marked file truly has 0 bytes allocated on disk (`OFFLINE` / `RECALL_ON_OPEN`
+/// or `RECALL_ON_DATA_ACCESS` with `GetCompressedFileSizeW == 0`). Locally hydrated synced files return `false`.
+pub fn is_cloud_unhydrated(path: &Path, entry_attrs: u32, size: u64) -> bool {
+    if entry_attrs & (attrs::OFFLINE | attrs::RECALL_ON_OPEN) != 0 {
+        return true;
+    }
+    if entry_attrs & attrs::RECALL_ON_DATA_ACCESS == 0 || size == 0 {
+        return false;
+    }
+    let wp = long_path(path);
+    unsafe {
+        let mut high = 0u32;
+        let low = GetCompressedFileSizeW(PCWSTR(wp.as_ptr()), Some(&mut high));
+        if low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR {
+            return true;
+        }
+        let allocated = ((high as u64) << 32) | (low as u64);
+        allocated == 0
+    }
 }
 
 #[cfg(test)]

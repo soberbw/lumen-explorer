@@ -1,3 +1,4 @@
+pub mod archive_cli;
 pub mod clipboard;
 pub mod dedup;
 pub mod dialog_jump;

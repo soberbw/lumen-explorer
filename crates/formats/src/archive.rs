@@ -17,6 +17,51 @@ pub struct ArchiveEntryInfo {
     pub compressed_size: u64,
 }
 
+pub fn is_previewable_archive_image(path_or_name: &str) -> bool {
+    let base = path_or_name.rsplit(['/', '\\']).next().unwrap_or(path_or_name);
+    if base.starts_with("._") {
+        return false;
+    }
+    let ext = base.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "ico"
+            | "svg"
+            | "svgz"
+            | "tif"
+            | "tiff"
+            | "psd"
+            | "avif"
+    )
+}
+
+fn normalize_inner_path(raw: &str) -> String {
+    let s = raw.replace('\\', "/");
+    s.trim_matches('/').trim_start_matches("./").to_owned()
+}
+
+fn decode_zip_entry_name(
+    raw_bytes: &[u8],
+    fallback_str: &str,
+    decoder: Option<fn(&[u8]) -> Option<String>>,
+) -> String {
+    if let Ok(utf8) = std::str::from_utf8(raw_bytes) {
+        return utf8.to_owned();
+    }
+    if let Some(dec) = decoder {
+        if let Some(decoded) = dec(raw_bytes) {
+            return decoded;
+        }
+    }
+    fallback_str.to_owned()
+}
+
 fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let mut rel = PathBuf::new();
@@ -31,6 +76,13 @@ fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
 }
 
 pub fn list_archive_entries(archive_path: &Path) -> anyhow::Result<Vec<ArchiveEntryInfo>> {
+    list_archive_entries_with_decoder(archive_path, None)
+}
+
+pub fn list_archive_entries_with_decoder(
+    archive_path: &Path,
+    raw_decoder: Option<fn(&[u8]) -> Option<String>>,
+) -> anyhow::Result<Vec<ArchiveEntryInfo>> {
     let ext = archive_path
         .extension()
         .and_then(|e| e.to_str())
@@ -47,8 +99,11 @@ pub fn list_archive_entries(archive_path: &Path) -> anyhow::Result<Vec<ArchiveEn
         let mut zip = ZipArchive::new(f)?;
         let mut out = Vec::with_capacity(zip.len());
         for i in 0..zip.len() {
-            let entry = zip.by_index(i)?;
-            let raw = entry.name().trim_end_matches('/').to_owned();
+            let Ok(entry) = zip.by_index_raw(i) else {
+                continue;
+            };
+            let decoded = decode_zip_entry_name(entry.name_raw(), entry.name(), raw_decoder);
+            let raw = decoded.trim_end_matches(['/', '\\']).to_owned();
             if raw.is_empty() {
                 continue;
             }
@@ -130,6 +185,245 @@ pub fn list_archive_entries(archive_path: &Path) -> anyhow::Result<Vec<ArchiveEn
     }
 
     anyhow::bail!("暂不支持直览该压缩格式：.{ext}")
+}
+
+/// Reads up to `max_bytes` for a single archive entry in memory.
+pub fn read_archive_entry_bytes(
+    archive_path: &Path,
+    inner_path: &str,
+    max_bytes: usize,
+    raw_decoder: Option<fn(&[u8]) -> Option<String>>,
+) -> anyhow::Result<Vec<u8>> {
+    let target = normalize_inner_path(inner_path);
+    if target.is_empty() {
+        anyhow::bail!("目标路径为空");
+    }
+    let ext = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name_lower = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "zip" {
+        let f = File::open(archive_path)?;
+        let mut zip = ZipArchive::new(f)?;
+        for i in 0..zip.len() {
+            let matches_idx = {
+                let Ok(raw_ent) = zip.by_index_raw(i) else {
+                    continue;
+                };
+                if raw_ent.is_dir() {
+                    false
+                } else {
+                    let decoded = decode_zip_entry_name(raw_ent.name_raw(), raw_ent.name(), raw_decoder);
+                    normalize_inner_path(&decoded) == target
+                }
+            };
+            if matches_idx {
+                let entry = zip.by_index(i)?;
+                let mut buf = Vec::with_capacity((entry.size() as usize).min(max_bytes));
+                entry.take(max_bytes as u64).read_to_end(&mut buf)?;
+                return Ok(buf);
+            }
+        }
+        anyhow::bail!("压缩包中未找到文件：{target}");
+    }
+
+    if ext == "7z" {
+        let f = File::open(archive_path)?;
+        let mut reader = SevenZReader::new(f, sevenz_rust2::Password::empty())?;
+        let mut found: Option<Vec<u8>> = None;
+        reader.for_each_entries(|entry, r| {
+            if found.is_none() && !entry.is_directory() && normalize_inner_path(entry.name()) == target {
+                let mut buf = Vec::with_capacity((entry.size() as usize).min(max_bytes));
+                r.take(max_bytes as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| sevenz_rust2::Error::Io(e, "".into()))?;
+                found = Some(buf);
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        return found.ok_or_else(|| anyhow::anyhow!("7z 压缩包中未找到文件：{target}"));
+    }
+
+    if ext == "tar" || name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
+        let f = File::open(archive_path)?;
+        let mut found: Option<Vec<u8>> = None;
+        if ext == "tar" {
+            let mut ar = TarArchive::new(f);
+            for e in ar.entries()? {
+                let e = e?;
+                let p = normalize_inner_path(&e.path()?.to_string_lossy());
+                if !e.header().entry_type().is_dir() && p == target {
+                    let mut buf = Vec::with_capacity((e.size() as usize).min(max_bytes));
+                    e.take(max_bytes as u64).read_to_end(&mut buf)?;
+                    found = Some(buf);
+                    break;
+                }
+            }
+        } else {
+            let gz = GzDecoder::new(f);
+            let mut ar = TarArchive::new(gz);
+            for e in ar.entries()? {
+                let e = e?;
+                let p = normalize_inner_path(&e.path()?.to_string_lossy());
+                if !e.header().entry_type().is_dir() && p == target {
+                    let mut buf = Vec::with_capacity((e.size() as usize).min(max_bytes));
+                    e.take(max_bytes as u64).read_to_end(&mut buf)?;
+                    found = Some(buf);
+                    break;
+                }
+            }
+        }
+        return found.ok_or_else(|| anyhow::anyhow!("TAR 压缩包中未找到文件：{target}"));
+    }
+
+    anyhow::bail!("暂不支持从 .{ext} 读取单个条目")
+}
+
+/// Extracts up to `max_images` small/medium preview images inside an archive in a single pass.
+pub fn extract_archive_preview_images(
+    archive_path: &Path,
+    max_images: usize,
+    max_bytes_per_img: usize,
+    raw_decoder: Option<fn(&[u8]) -> Option<String>>,
+) -> Vec<(String, u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    if max_images == 0 {
+        return out;
+    }
+    let ext = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name_lower = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "zip" {
+        let Ok(f) = File::open(archive_path) else {
+            return out;
+        };
+        let Ok(mut zip) = ZipArchive::new(f) else {
+            return out;
+        };
+        for i in 0..zip.len() {
+            if out.len() >= max_images {
+                break;
+            }
+            let meta = {
+                let Ok(raw_ent) = zip.by_index_raw(i) else {
+                    continue;
+                };
+                if raw_ent.is_dir() || raw_ent.size() == 0 || raw_ent.size() > max_bytes_per_img as u64 {
+                    continue;
+                }
+                let decoded = decode_zip_entry_name(raw_ent.name_raw(), raw_ent.name(), raw_decoder);
+                let norm = normalize_inner_path(&decoded);
+                if !is_previewable_archive_image(&norm) {
+                    continue;
+                }
+                (norm, raw_ent.size())
+            };
+            if let Ok(entry) = zip.by_index(i) {
+                let mut buf = Vec::with_capacity((meta.1 as usize).min(max_bytes_per_img));
+                if entry.take(max_bytes_per_img as u64).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    out.push((meta.0, meta.1, buf));
+                }
+            }
+        }
+        return out;
+    }
+
+    if ext == "7z" {
+        let Ok(f) = File::open(archive_path) else {
+            return out;
+        };
+        let Ok(mut reader) = SevenZReader::new(f, sevenz_rust2::Password::empty()) else {
+            return out;
+        };
+        let _ = reader.for_each_entries(|entry, r| {
+            if out.len() >= max_images {
+                return Ok(false);
+            }
+            let norm = normalize_inner_path(entry.name());
+            if !entry.is_directory()
+                && entry.size() > 0
+                && entry.size() <= max_bytes_per_img as u64
+                && is_previewable_archive_image(&norm)
+            {
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                if r.take(max_bytes_per_img as u64).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    out.push((norm, entry.size(), buf));
+                }
+            }
+            Ok(true)
+        });
+        return out;
+    }
+
+    if ext == "tar" || name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
+        let Ok(f) = File::open(archive_path) else {
+            return out;
+        };
+        if ext == "tar" {
+            let mut ar = TarArchive::new(f);
+            if let Ok(entries) = ar.entries() {
+                for e in entries.flatten() {
+                    if out.len() >= max_images {
+                        break;
+                    }
+                    let Ok(p) = e.path() else { continue };
+                    let norm = normalize_inner_path(&p.to_string_lossy());
+                    let sz = e.size();
+                    if !e.header().entry_type().is_dir()
+                        && sz > 0
+                        && sz <= max_bytes_per_img as u64
+                        && is_previewable_archive_image(&norm)
+                    {
+                        let mut buf = Vec::with_capacity(sz as usize);
+                        if e.take(max_bytes_per_img as u64).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                            out.push((norm, sz, buf));
+                        }
+                    }
+                }
+            }
+        } else {
+            let gz = GzDecoder::new(f);
+            let mut ar = TarArchive::new(gz);
+            if let Ok(entries) = ar.entries() {
+                for e in entries.flatten() {
+                    if out.len() >= max_images {
+                        break;
+                    }
+                    let Ok(p) = e.path() else { continue };
+                    let norm = normalize_inner_path(&p.to_string_lossy());
+                    let sz = e.size();
+                    if !e.header().entry_type().is_dir()
+                        && sz > 0
+                        && sz <= max_bytes_per_img as u64
+                        && is_previewable_archive_image(&norm)
+                    {
+                        let mut buf = Vec::with_capacity(sz as usize);
+                        if e.take(max_bytes_per_img as u64).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                            out.push((norm, sz, buf));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Safely extracts archive into `dest_dir` with path-traversal protection and cancellation.
@@ -358,6 +652,9 @@ mod tests {
         let entries = list_archive_entries(&zip_path).unwrap();
         assert!(entries.iter().any(|e| e.full_path.contains("说明.txt")));
         assert!(entries.iter().any(|e| e.full_path.contains("data.bin")));
+
+        let bytes = read_archive_entry_bytes(&zip_path, "素材目录/说明.txt", 4096, None).unwrap();
+        assert_eq!(bytes, b"hello lumen \xe4\xb8\xad\xe6\x96\x87");
 
         let out_dir = tmp.path().join("解压目标");
         let extracted = extract_archive(&zip_path, &out_dir, &cancel).unwrap();

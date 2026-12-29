@@ -1,4 +1,5 @@
 /target/
+/target-dist/
 /tools/setup/target/
 /dist/
 *.pdb

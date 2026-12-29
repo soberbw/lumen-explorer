@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use image::imageops::FilterType;
@@ -122,11 +122,18 @@ fn resize_rgba_if_needed(
     Some((out_w, out_h, bgra))
 }
 
-/// Decodes Adobe Photoshop `.psd` / `.psb` (`8BPS`) preview:
-/// tries the merged composite Image Data first when resolution fits cleanly (crisp full-res!),
-/// or falls back to Image Resource 1036 (embedded JPEG thumbnail) for huge multi-gigapixel files.
+/// Decodes Adobe Photoshop `.psd` / `.psb` (`8BPS`) preview from a disk file.
 pub fn decode_psd_preview(path: &Path, max_px: u32) -> Option<DecodedPsd> {
-    let mut f = File::open(path).ok()?;
+    let f = File::open(path).ok()?;
+    decode_psd_reader(f, max_px)
+}
+
+/// Decodes Adobe Photoshop `.psd` / `.psb` (`8BPS`) preview from an in-memory buffer.
+pub fn decode_psd_bytes(bytes: &[u8], max_px: u32) -> Option<DecodedPsd> {
+    decode_psd_reader(Cursor::new(bytes), max_px)
+}
+
+fn decode_psd_reader<R: Read + Seek>(mut f: R, max_px: u32) -> Option<DecodedPsd> {
     let mut sig = [0u8; 4];
     f.read_exact(&mut sig).ok()?;
     if &sig != b"8BPS" {
