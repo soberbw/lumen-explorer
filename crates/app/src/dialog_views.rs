@@ -168,6 +168,13 @@ pub fn render_active_dialog(
                     )
                     .into_any_element(),
             );
+            let fits_one_screen = matches!(
+                win.preview.content,
+                PreviewContent::Image { .. }
+                    | PreviewContent::MediaThumb { .. }
+                    | PreviewContent::Pdf { .. }
+                    | PreviewContent::Presentation { .. }
+            );
             let preview_el = render_preview_body(
                 &win.preview,
                 pal,
@@ -180,13 +187,24 @@ pub fn render_active_dialog(
                 Some(pdf_next),
                 Some(open_ext),
             );
-            let _ = std::mem::discriminant(&win.preview.content);
+            let ql_wrapped = if fits_one_screen {
+                div()
+                    .w_full()
+                    .h(scaled_px(ql_h))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(preview_el)
+                    .into_any_element()
+            } else {
+                preview_el
+            };
             let modal_w = if matches!(win.preview.content, PreviewContent::Presentation { .. }) {
                 1080.0
             } else {
                 1020.0
             };
-            (entry_name, modal_w, preview_el)
+            (entry_name, modal_w, ql_wrapped)
         }
 
         DialogKind::CommandPalette => {
@@ -1572,6 +1590,19 @@ pub fn render_active_dialog(
                     pal,
                 ))
                 .child(setting_row(
+                    "显示底部状态栏",
+                    Some("开启后在窗口底部展示项目数量与后台索引进度"),
+                    switch_control("st-statusbar", s.show_status_bar, pal).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let next = !this.services.settings.show_status_bar;
+                            this.services.settings.show_status_bar = next;
+                            let _ = this.services.settings.save();
+                            cx.notify();
+                        },
+                    )),
+                    pal,
+                ))
+                .child(setting_row(
                     format!("全盘文件名索引：{} 条", idx_stats.total_items),
                     Some(&idx_stats.message),
                     action_button("st-reidx", "重建索引", ButtonTone::Secondary, idx_stats.indexing, pal)
@@ -1587,16 +1618,8 @@ pub fn render_active_dialog(
                         .pt(scaled_px(12.0))
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .justify_end()
                         .gap(scaled_px(12.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_size(scaled_px(11.5))
-                                .text_color(pal.text_subtle)
-                                .child("命令面板 Ctrl+Shift+P · 按 Esc 关闭"),
-                        )
                         .child(
                             action_button("st-ok", "完成", ButtonTone::Primary, false, pal)
                                 .on_click(cx.listener(|this, _, _, cx| {

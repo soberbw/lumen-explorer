@@ -1653,11 +1653,45 @@ impl LumenWindow {
 
     pub fn update_preview_for_selection(&mut self, cx: &mut Context<Self>) {
         let in_gallery = self.active_pane().view_mode == ViewMode::Gallery;
+        let in_ql = matches!(self.dialog, Some(DialogKind::QuickLook));
         let should_load = in_gallery
             || self.services.settings.preview_open
-            || matches!(self.dialog, Some(DialogKind::QuickLook));
+            || in_ql;
         if !should_load {
             self.stop_active_media(cx);
+            return;
+        }
+        let sel = self.active_pane().selected_entries();
+        if !in_gallery && !in_ql && sel.len() > 1 {
+            self.preview.cancel.store(true, Ordering::Relaxed);
+            self.preview.generation += 1;
+            self.stop_active_media(cx);
+            let folder_count = sel.iter().filter(|e| e.is_dir()).count();
+            let file_count = sel.len().saturating_sub(folder_count);
+            let total_file_bytes: u64 = sel.iter().filter(|e| !e.is_dir()).map(|e| e.size).sum();
+            let latest_modified_ms = sel.iter().map(|e| e.modified_ms).max().unwrap_or(0);
+            let title = if file_count == 0 {
+                format!("{folder_count} 个文件夹")
+            } else if folder_count == 0 {
+                format!("{file_count} 个文件")
+            } else {
+                format!("已选 {} 项", sel.len())
+            };
+            let items = sel
+                .iter()
+                .take(40)
+                .map(|e| (e.shown_name().to_owned(), e.is_dir()))
+                .collect();
+            self.preview.target = sel.first().cloned();
+            self.preview.content = PreviewContent::MultiSelection {
+                title,
+                folder_count,
+                file_count,
+                total_file_bytes,
+                latest_modified_ms,
+                items,
+            };
+            cx.notify();
             return;
         }
         let target = self.active_pane().focused_entry().cloned();
@@ -4236,6 +4270,7 @@ impl LumenWindow {
             }
             CommandId::SelectAll => {
                 self.active_pane_mut().select_all();
+                self.update_preview_for_selection(cx);
                 cx.notify();
             }
             CommandId::DeleteToBin => {
@@ -6430,7 +6465,6 @@ impl LumenWindow {
         let workspaces = self.services.settings.workspaces.clone();
         let drives = self.services.drives.clone();
         let sidebar_hidden = !self.services.settings.sidebar_visible;
-        let idx_stats = self.services.index.stats();
         let tagged_groups: Vec<(ColorTag, usize)> = ColorTag::ALL
             .into_iter()
             .filter_map(|t| {
@@ -6439,14 +6473,6 @@ impl LumenWindow {
             })
             .collect();
         let hover = pal.wash;
-
-        let idx_sub = if idx_stats.indexing {
-            format!("v{} · 正在建立全盘索引（{} 项）…", lumen_platform::updater::CURRENT_VERSION, idx_stats.total_items)
-        } else if idx_stats.total_items > 0 {
-            format!("v{} · 全盘已索引 {} 条文件", lumen_platform::updater::CURRENT_VERSION, idx_stats.total_items)
-        } else {
-            format!("v{} · 极简高性能文件资源管理器", lumen_platform::updater::CURRENT_VERSION)
-        };
 
         let inner = div()
             .w_full()
@@ -6462,23 +6488,10 @@ impl LumenWindow {
                     .gap(scaled_px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(scaled_px(3.0))
-                            .child(
-                                div()
-                                    .text_size(scaled_px(22.0))
-                                    .font_weight(FW_SEMIBOLD)
-                                    .text_color(pal.text)
-                                    .child("Lumen"),
-                            )
-                            .child(
-                                div()
-                                    .font_features(ui_font_features())
-                                    .text_size(scaled_px(12.0))
-                                    .text_color(pal.text_subtle)
-                                    .child(idx_sub),
-                            ),
+                            .text_size(scaled_px(22.0))
+                            .font_weight(FW_SEMIBOLD)
+                            .text_color(pal.text)
+                            .child("Lumen"),
                     )
                     .child({
                         let is_def = is_registered_as_default_explorer();
@@ -6799,14 +6812,7 @@ impl LumenWindow {
                                 })),
                         ),
                 )
-            })
-            .child(
-                div()
-                    .pt(scaled_px(4.0))
-                    .text_size(scaled_px(11.5))
-                    .text_color(pal.text_subtle)
-                    .child("Ctrl+F 当前筛选 · Space 空格快览 · Ctrl+\\ 双栏并排 · Alt+S 文件暂存架 · Ctrl+Shift+P 命令面板"),
-            );
+            });
 
         div()
             .id("home-scroll")
@@ -7906,7 +7912,15 @@ impl LumenWindow {
                                             }))
                                         }),
                                 ),
-                        ),
+                        )
+                        .child({
+                            let p_ext = e.path.clone();
+                            icon_btn("gal-open-ext", "默认打开", false, false, pal).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_external_path(&p_ext, cx);
+                                }),
+                            )
+                        }),
                 )
                 .into_any_element()
         });
@@ -7922,8 +7936,19 @@ impl LumenWindow {
                 .and_then(|o| o.as_ref())
                 .is_some();
         let scale_f = (self.services.settings.scale_pct as f32 / 100.0).max(0.5);
-        let gal_h = ((self.last_vp_h / scale_f) - 244.0).clamp(360.0, 960.0);
-        let gal_is_image = hero_matches && matches!(self.preview.content, PreviewContent::Image { .. });
+        let status_reserve = if self.services.settings.show_status_bar { 26.0 } else { 0.0 };
+        let gal_h = ((self.last_vp_h / scale_f) - 246.0 - status_reserve).clamp(320.0, 960.0);
+        let gal_fits_viewport = !hero_matches
+            || hero_loading_with_thumb
+            || matches!(
+                self.preview.content,
+                PreviewContent::Image { .. }
+                    | PreviewContent::MediaThumb { .. }
+                    | PreviewContent::Pdf { .. }
+                    | PreviewContent::Presentation { .. }
+                    | PreviewContent::Folder { .. }
+                    | PreviewContent::BinaryOrFallback { .. }
+            );
         let gal_hooks = self.preview_hooks("gal-img-box", cx);
         let gal_media = self.preview_media_hooks(cx);
         let gal_extra = self.preview_extra_hooks(cx);
@@ -7943,15 +7968,14 @@ impl LumenWindow {
         } else if let Some(ref e) = focus_entry {
             let thumb = self.services.thumbs.get(&e.path).and_then(|o| o.clone());
             div()
+                .size_full()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(scaled_px(10.0))
                 .child(if let Some(ri) = thumb {
                     img(gpui::ImageSource::Render(ri))
-                        .w_full()
-                        .h(scaled_px((gal_h - 16.0).max(280.0)))
+                        .size_full()
                         .object_fit(ObjectFit::Contain)
                         .rounded(scaled_px(8.0))
                         .into_any_element()
@@ -7968,14 +7992,6 @@ impl LumenWindow {
                         .text_color(pal.category_color(e.category))
                         .child(pal.category_glyph(e.category))
                         .into_any_element()
-                })
-                .when(!hero_loading_with_thumb, |d| {
-                    d.child(
-                        div()
-                            .text_size(scaled_px(12.0))
-                            .text_color(pal.text_subtle)
-                            .child("← / → 切换 · 空格全屏"),
-                    )
                 })
                 .into_any_element()
         } else {
@@ -7994,12 +8010,22 @@ impl LumenWindow {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when_else(gal_is_image, |d| d.overflow_hidden(), |d| d.overflow_y_scroll())
-                    .p(scaled_px(6.0))
+                    .when_else(gal_fits_viewport, |d| d.overflow_hidden(), |d| d.overflow_y_scroll())
+                    .p(scaled_px(8.0))
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().w_full().child(preview_stage)),
+                    .flex_col()
+                    .child(if gal_fits_viewport {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .child(preview_stage)
+                            .into_any_element()
+                    } else {
+                        div().w_full().child(preview_stage).into_any_element()
+                    }),
             )
             .child(
                 div()
@@ -9302,6 +9328,8 @@ impl gpui::Render for LumenWindow {
         let preview_px = preview_w_logical * scale_factor;
         let avail_w = (vp_w - sidebar_px - preview_px).max(300.0);
         let pane_content_w = if has_right_pane { avail_w * 0.5 } else { avail_w };
+        let show_status = self.services.settings.show_status_bar;
+        let top_bottom_chrome = if show_status { 108.0 } else { 82.0 };
 
         let top_tabs = self.render_top_tabs(&pal, window, cx);
         let toolbar = self.render_toolbar(&pal, window, cx);
@@ -9325,7 +9353,6 @@ impl gpui::Render for LumenWindow {
 
             let shelf_items = self.services.shelf.clone();
             let cur_dir = self.active_pane().location.as_path().cloned();
-            let can_stage = !self.active_pane().selected_entries().is_empty();
             let hover_shelf = pal.wash;
 
             let shelf_is_empty = shelf_items.is_empty();
@@ -9395,26 +9422,6 @@ impl gpui::Render for LumenWindow {
                                         .flex()
                                         .items_center()
                                         .gap(scaled_px(4.0))
-                                        .when(can_stage, |d| {
-                                            d.child(
-                                                icon_btn("shelf-add-sel", "+ 加入选中", false, false, &pal).on_click(
-                                                    cx.listener(|this, _, _, cx| {
-                                                        let sel = this.active_pane().selected_entries();
-                                                        let mut added = 0usize;
-                                                        for e in sel {
-                                                            if !this.services.shelf.contains(&e.path) {
-                                                                this.services.shelf.push(e.path);
-                                                                added += 1;
-                                                            }
-                                                        }
-                                                        if added > 0 {
-                                                            this.push_toast(format!("已加入 {added} 项到暂存架"), cx);
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                ),
-                                            )
-                                        })
                                         .when(!shelf_items.is_empty(), |d| {
                                             d.child(
                                                 icon_btn("shelf-clr", "清空", false, false, &pal).on_click(
@@ -9598,7 +9605,7 @@ impl gpui::Render for LumenWindow {
                     .flex_col()
                     .when(show_side_preview, |d| {
                         let shelf_h = if shelf_on { shelf_dock_h } else { 32.0 };
-                        let avail_pv_h = (vp_h / scale_factor - 108.0 - shelf_h).max(300.0);
+                        let avail_pv_h = (vp_h / scale_factor - top_bottom_chrome - shelf_h).max(300.0);
                         let media_h_hint = (avail_pv_h - 165.0).clamp(260.0, 780.0);
                         let ql_owns_media = matches!(self.dialog, Some(DialogKind::QuickLook))
                             && matches!(self.preview.content, PreviewContent::MediaThumb { .. });
@@ -9637,7 +9644,7 @@ impl gpui::Render for LumenWindow {
             None
         };
 
-        let status_bar = self.render_status_bar(&pal, cx);
+        let status_bar = show_status.then(|| self.render_status_bar(&pal, cx));
         let ctx_menu = self.render_context_menu(vp_w, vp_h, &pal, cx);
         let tools_menu = self.render_tools_dropdown(&pal, cx);
         let modal = render_active_dialog(self, &pal, window, cx);
@@ -9645,7 +9652,7 @@ impl gpui::Render for LumenWindow {
             div()
                 .absolute()
                 .right(scaled_px(18.0))
-                .bottom(scaled_px(38.0))
+                .bottom(scaled_px(if show_status { 38.0 } else { 14.0 }))
                 .px(scaled_px(14.0))
                 .py(scaled_px(8.0))
                 .rounded(scaled_px(8.0))
@@ -9890,7 +9897,7 @@ impl gpui::Render for LumenWindow {
                         .child(pp)
                     }),
             )
-            .child(status_bar)
+            .when_some(status_bar, |d, sb| d.child(sb))
             .when_some(marquee_el, |d, me| d.child(me))
             .when_some(tools_menu, |d, tm| d.child(tm))
             .when_some(ctx_menu, |d, cm| d.child(cm))

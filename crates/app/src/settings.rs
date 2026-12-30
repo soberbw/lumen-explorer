@@ -126,6 +126,8 @@ pub struct AppSettings {
     pub dialog_quick_jump: bool,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    #[serde(default = "default_false")]
+    pub show_status_bar: bool,
 }
 
 impl Default for AppSettings {
@@ -163,6 +165,7 @@ impl Default for AppSettings {
             favorites_quick_seeded: true,
             dialog_quick_jump: true,
             auto_update: true,
+            show_status_bar: false,
         }
     }
 }
