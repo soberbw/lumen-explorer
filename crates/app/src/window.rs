@@ -1864,6 +1864,8 @@ impl LumenWindow {
             self.preview.loaded_max_px = 0;
             self.preview.md_show_source = false;
             self.preview.archive_img_idx = 0;
+            self.preview.ppt_slide_idx = 0;
+            self.preview.ppt_img_idx = 0;
             self.preview_pan_drag = None;
         }
         let archive_source = match &self.active_pane().location {
@@ -2079,6 +2081,79 @@ impl LumenWindow {
         let next = (self.preview.pdf_page as isize + delta).max(0) as u32;
         let target = self.preview.target.clone();
         self.trigger_preview_load(target, next, cx);
+    }
+
+    pub fn select_ppt_slide(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let (target_path, image_paths, next_idx) = match &mut self.preview.content {
+            PreviewContent::Presentation {
+                slides,
+                active_slide,
+                active_images,
+                ..
+            } => {
+                if slides.is_empty() {
+                    return;
+                }
+                let clamped = idx.min(slides.len() - 1);
+                if clamped == *active_slide {
+                    return;
+                }
+                *active_slide = clamped;
+                self.preview.ppt_slide_idx = clamped;
+                self.preview.ppt_img_idx = 0;
+                active_images.clear();
+                let imgs = slides[clamped].image_paths.clone();
+                let path = self.preview.target.as_ref().map(|e| e.path.clone());
+                (path, imgs, clamped)
+            }
+            _ => return,
+        };
+        cx.notify();
+
+        let Some(path) = target_path else {
+            return;
+        };
+        if image_paths.is_empty() {
+            return;
+        }
+        let req_gen = self.preview.generation;
+        let archive_source = match &self.active_pane().location {
+            Location::Archive { archive_path, .. } => path
+                .strip_prefix(archive_path)
+                .ok()
+                .map(|rel| (archive_path.clone(), rel.to_string_lossy().replace('\\', "/"))),
+            _ => None,
+        };
+        cx.spawn(async move |weak, cx| {
+            let assets = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::preview::load_pptx_slide_assets(
+                        &path,
+                        archive_source.as_ref(),
+                        &image_paths,
+                        1400,
+                    )
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.preview.generation != req_gen {
+                    return;
+                }
+                if let PreviewContent::Presentation {
+                    active_slide,
+                    active_images,
+                    ..
+                } = &mut this.preview.content
+                {
+                    if *active_slide == next_idx {
+                        *active_images = assets;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn schedule_ui_refresh_pulse(&mut self, cx: &mut Context<Self>) {
@@ -3809,9 +3884,20 @@ impl LumenWindow {
                     self.dialog = None;
                     self.stop_active_media(cx);
                     cx.notify();
-                } else if self.active_pane().focused_entry().is_some() {
+                } else if let Some(focused) = self.active_pane().focused_entry().cloned() {
                     self.dialog = Some(DialogKind::QuickLook);
-                    self.update_preview_for_selection(cx);
+                    let already_loaded = self.preview.target.as_ref().map(|t| &t.path)
+                        == Some(&focused.path)
+                        && !matches!(
+                            self.preview.content,
+                            PreviewContent::Empty | PreviewContent::Loading(_) | PreviewContent::Error(_)
+                        );
+                    if already_loaded {
+                        self.sync_active_media_for_target(Some(&focused), cx);
+                        cx.notify();
+                    } else {
+                        self.update_preview_for_selection(cx);
+                    }
                 }
             }
             CommandId::Rename => {
@@ -4415,11 +4501,36 @@ impl LumenWindow {
                         return;
                     }
                 }
-                "left" | "up" => {
+                "left" => {
                     self.step_quick_look(-1, cx);
                     return;
                 }
-                "right" | "down" => {
+                "right" => {
+                    self.step_quick_look(1, cx);
+                    return;
+                }
+                "up" => {
+                    if let PreviewContent::Presentation { active_slide, .. } = &self.preview.content {
+                        if *active_slide > 0 {
+                            self.select_ppt_slide(*active_slide - 1, cx);
+                        }
+                        return;
+                    }
+                    self.step_quick_look(-1, cx);
+                    return;
+                }
+                "down" => {
+                    if let PreviewContent::Presentation {
+                        active_slide,
+                        slides,
+                        ..
+                    } = &self.preview.content
+                    {
+                        if *active_slide + 1 < slides.len() {
+                            self.select_ppt_slide(*active_slide + 1, cx);
+                        }
+                        return;
+                    }
                     self.step_quick_look(1, cx);
                     return;
                 }
@@ -4991,6 +5102,8 @@ impl LumenWindow {
         let ent3 = cx.entity().clone();
         let ent4 = cx.entity().clone();
         let ent5 = cx.entity().clone();
+        let ent6 = cx.entity().clone();
+        let ent7 = cx.entity().clone();
         PreviewExtraHooks {
             on_toggle_md_source: Some(std::rc::Rc::new(move |_w, cx| {
                 ent1.update(cx, |this, cx| {
@@ -5003,6 +5116,17 @@ impl LumenWindow {
                     this.preview.archive_img_idx = idx;
                     this.preview.img_zoom = 1.0;
                     this.preview.img_pan = (0.0, 0.0);
+                    cx.notify();
+                });
+            })),
+            on_select_ppt_slide: Some(std::rc::Rc::new(move |idx, _w, cx| {
+                ent6.update(cx, |this, cx| {
+                    this.select_ppt_slide(idx, cx);
+                });
+            })),
+            on_select_ppt_img: Some(std::rc::Rc::new(move |idx, _w, cx| {
+                ent7.update(cx, |this, cx| {
+                    this.preview.ppt_img_idx = idx;
                     cx.notify();
                 });
             })),
@@ -9476,6 +9600,8 @@ impl gpui::Render for LumenWindow {
                         let shelf_h = if shelf_on { shelf_dock_h } else { 32.0 };
                         let avail_pv_h = (vp_h / scale_factor - 108.0 - shelf_h).max(300.0);
                         let media_h_hint = (avail_pv_h - 165.0).clamp(260.0, 780.0);
+                        let ql_owns_media = matches!(self.dialog, Some(DialogKind::QuickLook))
+                            && matches!(self.preview.content, PreviewContent::MediaThumb { .. });
                         d.child(
                             div()
                                 .id("preview-pane-scroll")
@@ -9485,18 +9611,20 @@ impl gpui::Render for LumenWindow {
                                 .p(scaled_px(12.0))
                                 .flex()
                                 .flex_col()
-                                .child(render_preview_body(
-                                    &self.preview,
-                                    &pal,
-                                    false,
-                                    Some(media_h_hint),
-                                    Some(&side_hooks),
-                                    Some(&side_media),
-                                    Some(&side_extra),
-                                    Some(pdf_prev),
-                                    Some(pdf_next),
-                                    Some(open_ext),
-                                )),
+                                .when(!ql_owns_media, |d| {
+                                    d.child(render_preview_body(
+                                        &self.preview,
+                                        &pal,
+                                        false,
+                                        Some(media_h_hint),
+                                        Some(&side_hooks),
+                                        Some(&side_media),
+                                        Some(&side_extra),
+                                        Some(pdf_prev),
+                                        Some(pdf_next),
+                                        Some(open_ext),
+                                    ))
+                                }),
                         )
                     })
                     .child(if show_gallery_shelf_only {

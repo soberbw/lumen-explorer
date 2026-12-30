@@ -15,7 +15,7 @@ use lumen_ui::{ButtonTone, action_button, hairline_h, switch_control, toolbar_ch
 
 use crate::commands::{COMMANDS, CommandId};
 use crate::dialogs::{DialogKind, recompute_batch_rename};
-use crate::preview::{PreviewContent, render_preview_body};
+use crate::preview::{PreviewContent, render_preview_body, render_quicklook_header_meta};
 use crate::window::LumenWindow;
 
 fn setting_section_label(title: &str, pal: &ThemePalette) -> gpui::Div {
@@ -77,6 +77,8 @@ pub fn render_active_dialog(
 ) -> Option<AnyElement> {
     let dlg = win.dialog.clone()?;
 
+    let mut header_extra: Option<AnyElement> = None;
+
     let (title, width_px, body) = match dlg {
         DialogKind::QuickLook => {
             let entry_name = win
@@ -110,13 +112,62 @@ pub fn render_active_dialog(
                     ent.update(cx, |this, cx| this.open_external_path(&p, cx));
                 }) as Box<dyn Fn(&std::path::Path, &mut Window, &mut gpui::App)>
             };
+            let open_ext_hdr = {
+                let ent = cx.entity().clone();
+                Box::new(move |p: &std::path::Path, _w: &mut Window, cx: &mut gpui::App| {
+                    let p = p.to_path_buf();
+                    ent.update(cx, |this, cx| this.open_external_path(&p, cx));
+                }) as Box<dyn Fn(&std::path::Path, &mut Window, &mut gpui::App)>
+            };
 
             let vp_h: f32 = window.viewport_size().height.into();
             let scale_f = (win.services.settings.scale_pct as f32 / 100.0).max(0.5);
-            let ql_h = ((vp_h / scale_f) * 0.66).clamp(400.0, 860.0);
+            let ql_h = ((vp_h / scale_f) * 0.74).clamp(420.0, 900.0);
             let preview_hooks = win.preview_hooks("ql-img-box", cx);
             let media_hooks = win.preview_media_hooks(cx);
             let extra_hooks = win.preview_extra_hooks(cx);
+            let ql_meta = render_quicklook_header_meta(
+                &win.preview,
+                pal,
+                Some(&extra_hooks),
+                Some(open_ext_hdr),
+            );
+            header_extra = Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(8.0))
+                    .when_some(ql_meta, |d, m| d.child(m))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(scaled_px(2.0))
+                            .child(
+                                lumen_ui::icon_svg_btn(
+                                    "ql-prev",
+                                    lumen_ui::UiIcon::ChevronLeft,
+                                    14.0,
+                                    false,
+                                    false,
+                                    pal,
+                                )
+                                .on_click(prev_cb),
+                            )
+                            .child(
+                                lumen_ui::icon_svg_btn(
+                                    "ql-next",
+                                    lumen_ui::UiIcon::ChevronRight,
+                                    14.0,
+                                    false,
+                                    false,
+                                    pal,
+                                )
+                                .on_click(next_cb),
+                            ),
+                    )
+                    .into_any_element(),
+            );
             let preview_el = render_preview_body(
                 &win.preview,
                 pal,
@@ -129,49 +180,13 @@ pub fn render_active_dialog(
                 Some(pdf_next),
                 Some(open_ext),
             );
-            let can_zoom = matches!(
-                win.preview.content,
-                PreviewContent::Image { .. } | PreviewContent::Pdf { .. }
-            );
-            let ql_hint = if can_zoom {
-                "滚轮缩放 · 拖拽细节 · 双击还原 · ← / → 切换 · 空格或 Esc 关闭"
+            let _ = std::mem::discriminant(&win.preview.content);
+            let modal_w = if matches!(win.preview.content, PreviewContent::Presentation { .. }) {
+                1080.0
             } else {
-                "← / → 切换 · 空格或 Esc 关闭"
+                1020.0
             };
-            let el = div()
-                .flex()
-                .flex_col()
-                .gap(scaled_px(10.0))
-                .child(preview_el)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .pt(scaled_px(2.0))
-                        .child(
-                            div()
-                                .text_size(scaled_px(12.0))
-                                .text_color(pal.text_subtle)
-                                .child(ql_hint),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(scaled_px(6.0))
-                                .child(
-                                    action_button("ql-prev", "上一项", ButtonTone::Secondary, false, pal)
-                                        .on_click(prev_cb),
-                                )
-                                .child(
-                                    action_button("ql-next", "下一项", ButtonTone::Secondary, false, pal)
-                                        .on_click(next_cb),
-                                ),
-                        ),
-                )
-                .into_any_element();
-            (entry_name, 1020.0, el)
+            (entry_name, modal_w, preview_el)
         }
 
         DialogKind::CommandPalette => {
@@ -1640,10 +1655,12 @@ pub fn render_active_dialog(
                                 .text_color(pal.text)
                                 .child(title),
                         )
+                        .when_some(header_extra, |d, ex| d.child(div().flex_shrink_0().child(ex)))
                         .child(
                             lumen_ui::icon_svg_btn("dlg-close", lumen_ui::UiIcon::Close, 14.0, false, false, pal).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.dialog = None;
+                                    this.stop_active_media(cx);
                                     cx.notify();
                                 }),
                             ),

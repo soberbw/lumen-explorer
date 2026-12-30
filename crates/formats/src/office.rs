@@ -11,6 +11,20 @@ pub struct DocumentPreview {
     pub thumbnail_jpeg: Option<Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PptSlideData {
+    pub number: u32,
+    pub title: String,
+    pub text: String,
+    pub notes: String,
+    pub image_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresentationPreview {
+    pub slides: Vec<PptSlideData>,
+}
+
 fn decode_xml_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
@@ -233,8 +247,57 @@ fn extract_xlsx<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<DocumentPrevi
     })
 }
 
-fn extract_pptx<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<DocumentPreview> {
-    let thumb = read_zip_bytes(zip, "docProps/thumbnail.jpeg", 2 * 1024 * 1024);
+fn extract_attr_ci(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let pos = tag.find(&needle)?;
+    let rest = &tag[pos + needle.len()..];
+    let end = rest.find('"')?;
+    Some(decode_xml_entities(&rest[..end]))
+}
+
+fn resolve_pptx_rel_target(target: &str) -> Option<String> {
+    let norm = target.trim().replace('\\', "/");
+    if norm.contains("://") {
+        return None;
+    }
+    let clean = if let Some(rest) = norm.strip_prefix("../") {
+        format!("ppt/{rest}")
+    } else if norm.starts_with('/') {
+        norm.trim_start_matches('/').to_owned()
+    } else if norm.starts_with("ppt/") {
+        norm
+    } else {
+        format!("ppt/slides/{norm}")
+    };
+    Some(clean)
+}
+
+fn parse_slide_rels(xml: &str) -> (Vec<String>, Option<String>) {
+    let mut images = Vec::new();
+    let mut notes = None;
+    let mut rest = xml;
+    while let Some(idx) = rest.find("<Relationship ") {
+        let Some(end) = rest[idx..].find('>') else { break };
+        let tag = &rest[idx..idx + end];
+        let rtype = extract_attr_ci(tag, "Type").unwrap_or_default();
+        let target = extract_attr_ci(tag, "Target").unwrap_or_default();
+        if let Some(resolved) = resolve_pptx_rel_target(&target) {
+            if rtype.ends_with("/image") {
+                if !images.contains(&resolved) {
+                    images.push(resolved);
+                }
+            } else if rtype.ends_with("/notesSlide") && notes.is_none() {
+                notes = Some(resolved);
+            }
+        }
+        rest = &rest[idx + end + 1..];
+    }
+    (images, notes)
+}
+
+fn extract_pptx_slides_from_zip<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+) -> Option<PresentationPreview> {
     let mut slide_names: Vec<(u32, String)> = Vec::new();
     for i in 0..zip.len() {
         if let Ok(entry) = zip.by_index(i) {
@@ -249,20 +312,144 @@ fn extract_pptx<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<DocumentPrevi
         }
     }
     slide_names.sort_by_key(|(n, _)| *n);
-    if slide_names.is_empty() && thumb.is_none() {
+    if slide_names.is_empty() {
         return None;
     }
 
-    let mut sections = Vec::new();
-    for (num, name) in slide_names.into_iter().take(40) {
-        if let Some(xml) = read_zip_text(zip, &name, 1024 * 1024) {
-            let txt = extract_tag_text_paragraphs(&xml, &["/a:p"], &["a:tab"]);
-            if !txt.is_empty() {
-                sections.push(format!("── 第 {num} 页 ──\n{txt}"));
-            } else {
-                sections.push(format!("── 第 {num} 页 ──\n（无文本内容 / 纯图像幻灯片）"));
-            }
+    let mut slides = Vec::with_capacity(slide_names.len().min(80));
+    for (num, name) in slide_names.into_iter().take(80) {
+        let text = read_zip_text(zip, &name, 1024 * 1024)
+            .map(|xml| extract_tag_text_paragraphs(&xml, &["/a:p"], &["a:tab"]))
+            .unwrap_or_default();
+
+        let rels_name = format!("ppt/slides/_rels/slide{num}.xml.rels");
+        let (image_paths, notes_path) = read_zip_text(zip, &rels_name, 256 * 1024)
+            .map(|xml| parse_slide_rels(&xml))
+            .unwrap_or_default();
+
+        let notes = notes_path
+            .and_then(|np| read_zip_text(zip, &np, 256 * 1024))
+            .map(|xml| {
+                let raw = extract_tag_text_paragraphs(&xml, &["/a:p"], &["a:tab"]);
+                raw.lines()
+                    .filter(|l| l.trim() != num.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+
+        let title = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|s| {
+                if s.chars().count() > 40 {
+                    let t: String = s.chars().take(40).collect();
+                    format!("{t}…")
+                } else {
+                    s.to_owned()
+                }
+            })
+            .unwrap_or_else(|| {
+                if !image_paths.is_empty() {
+                    format!("第 {num} 页（图片）")
+                } else {
+                    format!("第 {num} 页")
+                }
+            });
+
+        slides.push(PptSlideData {
+            number: num,
+            title,
+            text,
+            notes,
+            image_paths,
+        });
+    }
+
+    Some(PresentationPreview { slides })
+}
+
+pub fn extract_presentation_preview(path: &Path) -> Option<PresentationPreview> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "pptx" | "pptm") {
+        return None;
+    }
+    let f = File::open(path).ok()?;
+    let mut zip = ZipArchive::new(f).ok()?;
+    extract_pptx_slides_from_zip(&mut zip)
+}
+
+pub fn extract_presentation_preview_from_bytes(ext: &str, raw: &[u8]) -> Option<PresentationPreview> {
+    if !matches!(ext.to_ascii_lowercase().as_str(), "pptx" | "pptm") {
+        return None;
+    }
+    let mut zip = ZipArchive::new(Cursor::new(raw)).ok()?;
+    extract_pptx_slides_from_zip(&mut zip)
+}
+
+pub fn read_pptx_media_entries(
+    path: &Path,
+    inner_paths: &[String],
+    max_each_bytes: usize,
+) -> Vec<(String, Vec<u8>)> {
+    let Ok(f) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(mut zip) = ZipArchive::new(f) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in inner_paths.iter().take(6) {
+        if let Some(bytes) = read_zip_bytes(&mut zip, p, max_each_bytes) {
+            out.push((p.clone(), bytes));
         }
+    }
+    out
+}
+
+pub fn read_pptx_media_entries_from_bytes(
+    raw: &[u8],
+    inner_paths: &[String],
+    max_each_bytes: usize,
+) -> Vec<(String, Vec<u8>)> {
+    let Ok(mut zip) = ZipArchive::new(Cursor::new(raw)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in inner_paths.iter().take(6) {
+        if let Some(bytes) = read_zip_bytes(&mut zip, p, max_each_bytes) {
+            out.push((p.clone(), bytes));
+        }
+    }
+    out
+}
+
+fn extract_pptx<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<DocumentPreview> {
+    let thumb = read_zip_bytes(zip, "docProps/thumbnail.jpeg", 2 * 1024 * 1024);
+    let pres = extract_pptx_slides_from_zip(zip);
+    let sections: Vec<String> = pres
+        .as_ref()
+        .map(|p| {
+            p.slides
+                .iter()
+                .take(40)
+                .map(|s| {
+                    if s.text.is_empty() {
+                        format!("── 第 {} 页 ──\n（无文本内容 / 纯图像幻灯片）", s.number)
+                    } else {
+                        format!("── 第 {} 页 ──\n{}", s.number, s.text)
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if sections.is_empty() && thumb.is_none() {
+        return None;
     }
 
     Some(DocumentPreview {
@@ -572,5 +759,22 @@ mod tests {
         let x_pv = extract_document_preview(&xlsx).expect("xlsx preview");
         assert!(x_pv.text.contains("销售表"));
         assert!(x_pv.text.contains("项目  |  金额"));
+
+        let pptx = dir.path().join("deck.pptx");
+        {
+            let f = File::create(&pptx).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("ppt/slides/slide1.xml", SimpleFileOptions::default()).unwrap();
+            zw.write_all(r#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>第一页标题</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes()).unwrap();
+            zw.start_file("ppt/slides/_rels/slide1.xml.rels", SimpleFileOptions::default()).unwrap();
+            zw.write_all(br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>"#).unwrap();
+            zw.start_file("ppt/media/image1.png", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"PNGDATA").unwrap();
+            zw.finish().unwrap();
+        }
+        let pres = extract_presentation_preview(&pptx).expect("pptx slides");
+        assert_eq!(pres.slides.len(), 1);
+        assert_eq!(pres.slides[0].title, "第一页标题");
+        assert_eq!(pres.slides[0].image_paths, vec!["ppt/media/image1.png".to_owned()]);
     }
 }

@@ -315,6 +315,34 @@ impl D3dFrameGrabber {
                 out[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
             }
             self.context.Unmap(stage, 0);
+
+            // Guard against uninitialized FrameServer captures (all-zero BGRA -> renders invisible/blank)
+            // and fix opaque B8G8R8X8 captures where RGB is valid but alpha is 0.
+            let mut any_nonzero_rgb = false;
+            let mut any_nonzero_alpha = false;
+            let px_count = (target_w as usize) * (target_h as usize);
+            let step = (px_count / 256).max(1);
+            for pi in (0..px_count).step_by(step) {
+                let off = pi * 4;
+                if out[off] != 0 || out[off + 1] != 0 || out[off + 2] != 0 {
+                    any_nonzero_rgb = true;
+                }
+                if out[off + 3] != 0 {
+                    any_nonzero_alpha = true;
+                }
+                if any_nonzero_rgb && any_nonzero_alpha {
+                    break;
+                }
+            }
+            if !any_nonzero_alpha {
+                if !any_nonzero_rgb {
+                    return None;
+                }
+                for px in out.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+
             Some(PreviewBitmap {
                 orig_width: natural_w,
                 orig_height: natural_h,
@@ -420,10 +448,11 @@ fn run_player_thread(
             }
 
             let mut captured = None;
-            if is_video && vid_w > 0 && vid_h > 0 {
+            if is_video && vid_w > 0 && vid_h > 0 && (is_ready || pos_ms > 0) {
                 if let Some(ref mut g) = grabber {
                     let should_grab = (is_playing && last_frame_time.elapsed() >= Duration::from_millis(28))
-                        || dirty_seek_frame;
+                        || dirty_seek_frame
+                        || (frame_fail_streak > 0 && frame_fail_streak <= 12);
                     if should_grab {
                         if let Some(bmp) = g.capture(&player, vid_w, vid_h) {
                             captured = Some(bmp);

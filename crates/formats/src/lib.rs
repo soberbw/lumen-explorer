@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod highlight;
+pub mod html;
 pub mod markdown;
 pub mod office;
 pub mod photo_header;
