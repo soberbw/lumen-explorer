@@ -4990,6 +4990,7 @@ impl LumenWindow {
         let ent2 = cx.entity().clone();
         let ent3 = cx.entity().clone();
         let ent4 = cx.entity().clone();
+        let ent5 = cx.entity().clone();
         PreviewExtraHooks {
             on_toggle_md_source: Some(std::rc::Rc::new(move |_w, cx| {
                 ent1.update(cx, |this, cx| {
@@ -5054,6 +5055,11 @@ impl LumenWindow {
                         });
                     })
                     .detach();
+                });
+            })),
+            on_copied: Some(std::rc::Rc::new(move |_w, cx| {
+                ent5.update(cx, |this, cx| {
+                    this.push_toast("已复制正文内容", cx);
                 });
             })),
         }
@@ -9475,8 +9481,10 @@ impl gpui::Render for LumenWindow {
                                 .id("preview-pane-scroll")
                                 .flex_1()
                                 .min_h_0()
-                                .overflow_y_scroll()
+                                .overflow_hidden()
                                 .p(scaled_px(12.0))
+                                .flex()
+                                .flex_col()
                                 .child(render_preview_body(
                                     &self.preview,
                                     &pal,

@@ -53,6 +53,7 @@ pub struct PreviewExtraHooks {
     pub on_select_archive_img: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
     pub on_open_archive: Option<Rc<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
     pub on_extract_archive: Option<Rc<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
+    pub on_copied: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
 }
 
 #[derive(Debug, Clone)]
@@ -661,15 +662,22 @@ pub fn load_preview_sync(
 
 fn preview_image_box(
     ri: Arc<RenderImage>,
-    box_h: gpui::Pixels,
+    box_h: Option<gpui::Pixels>,
     pad: gpui::Pixels,
     framed_page: Option<&ThemePalette>,
     zoom_ctx: Option<(&PreviewState, &PreviewImageHooks, &ThemePalette)>,
 ) -> gpui::AnyElement {
+    let apply_box_size = |d: gpui::Div| match box_h {
+        Some(h) => d.w_full().h(h),
+        None => d.w_full().flex_1().min_h_0(),
+    };
+    let apply_box_size_s = |d: gpui::Stateful<gpui::Div>| match box_h {
+        Some(h) => d.w_full().h(h),
+        None => d.w_full().flex_1().min_h_0(),
+    };
+
     let Some((state, hooks, pal)) = zoom_ctx else {
-        return div()
-            .w_full()
-            .h(box_h)
+        return apply_box_size(div())
             .p(pad)
             .rounded(scaled_px(8.0))
             .flex()
@@ -697,11 +705,8 @@ fn preview_image_box(
     let on_reset = hooks.on_reset.clone();
     let reset_id: gpui::SharedString = format!("{}-reset", hooks.box_id).into();
 
-    div()
-        .id(hooks.box_id)
+    apply_box_size_s(div().id(hooks.box_id))
         .relative()
-        .w_full()
-        .h(box_h)
         .when(zoom <= 1.01, |d| d.p(pad))
         .rounded(scaled_px(8.0))
         .overflow_hidden()
@@ -790,6 +795,55 @@ fn preview_image_box(
         .into_any_element()
 }
 
+fn wrap_copy_corner_box(
+    copy_id: &'static str,
+    raw_text: String,
+    large: bool,
+    pal: &ThemePalette,
+    on_copied: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
+    inner: gpui::AnyElement,
+) -> gpui::AnyElement {
+    let hover = pal.wash;
+    let press = pal.wash_strong;
+    div()
+        .relative()
+        .w_full()
+        .when(large, |d| d.flex().flex_col())
+        .when(!large, |d| d.flex_1().min_h_0().flex().flex_col())
+        .child(inner)
+        .child(
+            div()
+                .id(copy_id)
+                .absolute()
+                .top(scaled_px(6.0))
+                .right(scaled_px(8.0))
+                .h(scaled_px(22.0))
+                .px(scaled_px(8.0))
+                .rounded(scaled_px(5.0))
+                .bg(pal.elevated)
+                .border_1()
+                .border_color(pal.line_strong)
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .text_size(scaled_px(11.0))
+                .font_weight(FW_MEDIUM)
+                .text_color(pal.text_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover).text_color(pal.text))
+                .active(move |s| s.bg(press).opacity(0.85))
+                .on_click(move |_, w, cx| {
+                    let _ = lumen_platform::clipboard::copy_text_to_clipboard(&raw_text);
+                    if let Some(ref cb) = on_copied {
+                        cb(w, cx);
+                    }
+                })
+                .child("复制"),
+        )
+        .into_any_element()
+}
+
 pub fn render_preview_body(
     state: &PreviewState,
     pal: &ThemePalette,
@@ -815,6 +869,16 @@ pub fn render_preview_body(
 
     let media_h_val = max_media_h.unwrap_or(if large { 580.0 } else { 320.0 });
     let media_max_h = scaled_px(media_h_val);
+    let on_copied = extra_hooks.and_then(|h| h.on_copied.clone());
+    let mut header_right: Option<gpui::AnyElement> = None;
+    let subtle_tag = |txt: String, pal: &ThemePalette| -> gpui::AnyElement {
+        div()
+            .whitespace_nowrap()
+            .text_size(scaled_px(11.0))
+            .text_color(pal.text_subtle)
+            .child(txt)
+            .into_any_element()
+    };
 
     let content_block = match &state.content {
         PreviewContent::Empty => div().into_any_element(),
@@ -832,19 +896,26 @@ pub fn render_preview_body(
             .text_color(pal.danger)
             .child(msg.clone())
             .into_any_element(),
-        PreviewContent::Image { image, .. } => preview_image_box(
-            image.clone(),
-            media_max_h,
-            if large { scaled_px(0.0) } else { scaled_px(4.0) },
-            None,
-            img_hooks.map(|h| (state, h, pal)),
-        ),
+        PreviewContent::Image { image, .. } => {
+            header_right = Some(subtle_tag("图片".to_owned(), pal));
+            preview_image_box(
+                image.clone(),
+                if large { Some(media_max_h) } else { None },
+                if large { scaled_px(0.0) } else { scaled_px(2.0) },
+                None,
+                img_hooks.map(|h| (state, h, pal)),
+            )
+        }
         PreviewContent::MediaThumb {
             image,
             duration_ms,
             ..
         } => {
             let is_video = entry.category == FileCategory::Video;
+            header_right = Some(subtle_tag(
+                if is_video { "视频" } else { "音频" }.to_owned(),
+                pal,
+            ));
             let live_frame = if is_video {
                 state.media.frame.clone().or_else(|| image.clone())
             } else {
@@ -854,11 +925,18 @@ pub fn render_preview_body(
             let visual_h_val = (media_h_val - player_reserve).max(160.0);
             let visual_el = if is_video {
                 if let Some(ri) = live_frame {
-                    preview_image_box(ri, scaled_px(visual_h_val), scaled_px(4.0), None, None)
+                    preview_image_box(
+                        ri,
+                        if large { Some(scaled_px(visual_h_val)) } else { None },
+                        scaled_px(2.0),
+                        None,
+                        None,
+                    )
                 } else {
                     div()
                         .w_full()
-                        .h(scaled_px(if large { 240.0 } else { 140.0 }))
+                        .when(large, |d| d.h(scaled_px(240.0)))
+                        .when(!large, |d| d.flex_1().min_h(scaled_px(100.0)))
                         .rounded(scaled_px(8.0))
                         .bg(pal.input_bg)
                         .border_1()
@@ -887,8 +965,8 @@ pub fn render_preview_body(
                         .into_any_element()
                 }
             } else if let Some(ri) = live_frame {
-                let art_h = visual_h_val.clamp(110.0, if large { 280.0 } else { 150.0 });
-                preview_image_box(ri, scaled_px(art_h), scaled_px(6.0), None, None)
+                let art_h = visual_h_val.clamp(110.0, if large { 280.0 } else { 130.0 });
+                preview_image_box(ri, Some(scaled_px(art_h)), scaled_px(6.0), None, None)
             } else {
                 let ext_label = if entry.ext.is_empty() {
                     "AUDIO".to_owned()
@@ -897,7 +975,8 @@ pub fn render_preview_body(
                 };
                 div()
                     .w_full()
-                    .h(scaled_px(if large { 156.0 } else { 96.0 }))
+                    .h(scaled_px(if large { 156.0 } else { 92.0 }))
+                    .flex_shrink_0()
                     .rounded(scaled_px(8.0))
                     .bg(pal.input_bg)
                     .border_1()
@@ -1064,15 +1143,18 @@ pub fn render_preview_body(
             });
 
             div()
+                .w_full()
+                .when(!large, |d| d.flex_1().min_h_0())
                 .flex()
                 .flex_col()
                 .gap(scaled_px(8.0))
                 .child(visual_el)
-                .when_some(controls_el, |d, c| d.child(c))
+                .when_some(controls_el, |d, c| d.child(div().flex_shrink_0().child(c)))
                 .when_some(on_open_external, |d, cb| {
                     d.child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .justify_start()
                             .child(
                                 lumen_ui::action_button(
@@ -1092,67 +1174,76 @@ pub fn render_preview_body(
             page_index,
             page_count,
             image,
-        } => div()
-            .flex()
-            .flex_col()
-            .gap(scaled_px(8.0))
-            .when_some(image.clone(), |d, ri| {
-                d.child(preview_image_box(
-                    ri,
-                    media_max_h,
-                    scaled_px(4.0),
-                    Some(pal),
-                    img_hooks.map(|h| (state, h, pal)),
-                ))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(scaled_px(8.0))
-                    .child(
-                        div()
-                            .text_size(scaled_px(12.0))
-                            .text_color(pal.text_muted)
-                            .child(format!("第 {} / {} 页", page_index + 1, (*page_count).max(1))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(scaled_px(6.0))
-                            .when_some(on_pdf_prev, |d, cb| {
-                                let dis = *page_index == 0;
-                                let mut b = lumen_ui::action_button(
-                                    "pdf-prev",
-                                    "上一页",
-                                    lumen_ui::ButtonTone::Secondary,
-                                    dis,
-                                    pal,
-                                );
-                                if !dis {
-                                    b = b.on_click(move |_, w, cx| cb(w, cx));
-                                }
-                                d.child(b)
-                            })
-                            .when_some(on_pdf_next, |d, cb| {
-                                let dis = page_index + 1 >= *page_count;
-                                let mut b = lumen_ui::action_button(
-                                    "pdf-next",
-                                    "下一页",
-                                    lumen_ui::ButtonTone::Secondary,
-                                    dis,
-                                    pal,
-                                );
-                                if !dis {
-                                    b = b.on_click(move |_, w, cx| cb(w, cx));
-                                }
-                                d.child(b)
-                            }),
-                    ),
-            )
-            .into_any_element(),
+        } => {
+            header_right = Some(subtle_tag(
+                format!("PDF · {}/{} 页", page_index + 1, (*page_count).max(1)),
+                pal,
+            ));
+            div()
+                .w_full()
+                .when(!large, |d| d.flex_1().min_h_0())
+                .flex()
+                .flex_col()
+                .gap(scaled_px(8.0))
+                .when_some(image.clone(), |d, ri| {
+                    d.child(preview_image_box(
+                        ri,
+                        if large { Some(media_max_h) } else { None },
+                        scaled_px(2.0),
+                        Some(pal),
+                        img_hooks.map(|h| (state, h, pal)),
+                    ))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(scaled_px(8.0))
+                        .child(
+                            div()
+                                .text_size(scaled_px(12.0))
+                                .text_color(pal.text_muted)
+                                .child(format!("第 {} / {} 页", page_index + 1, (*page_count).max(1))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(6.0))
+                                .when_some(on_pdf_prev, |d, cb| {
+                                    let dis = *page_index == 0;
+                                    let mut b = lumen_ui::action_button(
+                                        "pdf-prev",
+                                        "上一页",
+                                        lumen_ui::ButtonTone::Secondary,
+                                        dis,
+                                        pal,
+                                    );
+                                    if !dis {
+                                        b = b.on_click(move |_, w, cx| cb(w, cx));
+                                    }
+                                    d.child(b)
+                                })
+                                .when_some(on_pdf_next, |d, cb| {
+                                    let dis = page_index + 1 >= *page_count;
+                                    let mut b = lumen_ui::action_button(
+                                        "pdf-next",
+                                        "下一页",
+                                        lumen_ui::ButtonTone::Secondary,
+                                        dis,
+                                        pal,
+                                    );
+                                    if !dis {
+                                        b = b.on_click(move |_, w, cx| cb(w, cx));
+                                    }
+                                    d.child(b)
+                                }),
+                        ),
+                )
+                .into_any_element()
+        }
         PreviewContent::Document {
             kind_label,
             text,
@@ -1163,101 +1254,79 @@ pub fn render_preview_body(
             let has_text = !text.trim().is_empty();
             let max_lines = if large { 420 } else { 140 };
             let doc_lines: Vec<String> = text.lines().take(max_lines).map(|s| s.to_owned()).collect();
+            let ext_btn = on_open_external.map(|cb| {
+                lumen_ui::icon_btn("pv-open-doc", "外部", false, false, pal)
+                    .on_click(move |_, w, cx| cb(&p_clone, w, cx))
+            });
+            header_right = Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(6.0))
+                    .child(subtle_tag(kind_label.clone(), pal))
+                    .when_some(ext_btn, |d, b| d.child(b))
+                    .into_any_element(),
+            );
+            let inner_doc = has_text.then(|| {
+                let scroll_box = div()
+                    .id("doc-preview-scroll")
+                    .w_full()
+                    .when(large, |d| d.max_h(media_max_h))
+                    .when(!large, |d| d.flex_1().min_h_0())
+                    .overflow_y_scroll()
+                    .p(scaled_px(10.0))
+                    .rounded(scaled_px(8.0))
+                    .bg(pal.input_bg)
+                    .border_1()
+                    .border_color(pal.line)
+                    .text_size(scaled_px(12.5))
+                    .line_height(scaled_px(19.0))
+                    .text_color(pal.text)
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(4.0))
+                    .children(doc_lines.into_iter().enumerate().map(|(li, ln)| {
+                        div()
+                            .w_full()
+                            .when(li == 0, |d| d.pr(scaled_px(54.0)))
+                            .child(if ln.trim().is_empty() {
+                                " ".to_owned()
+                            } else {
+                                ln
+                            })
+                    }))
+                    .into_any_element();
+                wrap_copy_corner_box(
+                    "pv-copy-doc",
+                    txt_for_copy,
+                    large,
+                    pal,
+                    on_copied.clone(),
+                    scroll_box,
+                )
+            });
+
             div()
+                .w_full()
+                .when(!large, |d| d.flex_1().min_h_0())
                 .flex()
                 .flex_col()
                 .gap(scaled_px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(scaled_px(8.0))
-                        .child(
-                            div()
-                                .text_size(scaled_px(11.5))
-                                .font_weight(FW_SEMIBOLD)
-                                .text_color(pal.text_muted)
-                                .child(kind_label.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(scaled_px(6.0))
-                                .when(has_text, |d| {
-                                    d.child(
-                                        lumen_ui::icon_btn(
-                                            "pv-copy-doc",
-                                            "复制文本",
-                                            false,
-                                            false,
-                                            pal,
-                                        )
-                                        .on_click(move |_, _, _| {
-                                            let _ = lumen_platform::clipboard::copy_text_to_clipboard(
-                                                &txt_for_copy,
-                                            );
-                                        }),
-                                    )
-                                })
-                                .when_some(on_open_external, |d, cb| {
-                                    d.child(
-                                        lumen_ui::icon_btn(
-                                            "pv-open-doc",
-                                            "外部打开",
-                                            false,
-                                            false,
-                                            pal,
-                                        )
-                                        .on_click(move |_, w, cx| cb(&p_clone, w, cx)),
-                                    )
-                                }),
-                        ),
-                )
                 .when_some(image.clone(), |d, ri| {
                     let h_img = if has_text {
-                        if large { 180.0 } else { 110.0 }
+                        if large { 180.0 } else { 100.0 }
                     } else {
                         media_h_val.clamp(180.0, 520.0)
                     };
                     d.child(preview_image_box(
                         ri,
-                        scaled_px(h_img),
+                        Some(scaled_px(h_img)),
                         scaled_px(4.0),
                         Some(pal),
                         None,
                     ))
                 })
-                .when(has_text, |d| {
-                    d.child(
-                        div()
-                            .id("doc-preview-scroll")
-                            .w_full()
-                            .max_h(media_max_h)
-                            .overflow_y_scroll()
-                            .p(scaled_px(10.0))
-                            .rounded(scaled_px(8.0))
-                            .bg(pal.input_bg)
-                            .border_1()
-                            .border_color(pal.line)
-                            .text_size(scaled_px(12.5))
-                            .line_height(scaled_px(19.0))
-                            .text_color(pal.text)
-                            .flex()
-                            .flex_col()
-                            .gap(scaled_px(4.0))
-                            .children(doc_lines.into_iter().map(|ln| {
-                                div()
-                                    .w_full()
-                                    .child(if ln.trim().is_empty() {
-                                        " ".to_owned()
-                                    } else {
-                                        ln
-                                    })
-                            })),
-                    )
-                })
+                .when_some(inner_doc, |d, box_el| d.child(box_el))
                 .into_any_element()
         }
         PreviewContent::Markdown {
@@ -1273,85 +1342,69 @@ pub fn render_preview_body(
             let show_source = state.md_show_source;
             let on_toggle_src = extra_hooks.and_then(|h| h.on_toggle_md_source.clone());
 
-            let header_bar = div()
+            let meta_lbl = if !images.is_empty() {
+                format!(
+                    "Markdown · {}图{}",
+                    images.len(),
+                    if *truncated { " · 截断" } else { "" }
+                )
+            } else if *truncated {
+                format!("Markdown · {encoding}")
+            } else {
+                format!("Markdown · {}行", lines.len())
+            };
+
+            let action_controls = div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(scaled_px(8.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(scaled_px(6.0))
-                        .child(
-                            div()
-                                .text_size(scaled_px(11.5))
-                                .font_weight(FW_SEMIBOLD)
-                                .text_color(pal.text_muted)
-                                .child("Markdown 文档"),
+                .gap(scaled_px(4.0))
+                .child(subtle_tag(meta_lbl, pal))
+                .when_some(on_toggle_src, |d, cb| {
+                    d.child(
+                        lumen_ui::icon_btn(
+                            "pv-md-mode",
+                            if show_source { "渲染" } else { "源码" },
+                            show_source,
+                            false,
+                            pal,
                         )
-                        .child(
-                            div()
-                                .text_size(scaled_px(11.0))
-                                .text_color(pal.text_subtle)
-                                .truncate()
-                                .child(if !images.is_empty() {
-                                    format!("{encoding} · {} 图{}", images.len(), if *truncated { " · 截取前段" } else { "" })
-                                } else if *truncated {
-                                    format!("{encoding} · 已截取前段")
-                                } else {
-                                    format!("{encoding} · {} 行", lines.len())
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(scaled_px(4.0))
-                        .when_some(on_toggle_src, |d, cb| {
-                            d.child(
-                                lumen_ui::icon_btn(
-                                    "pv-md-mode",
-                                    if show_source { "渲染视图" } else { "源码" },
-                                    show_source,
-                                    false,
-                                    pal,
-                                )
-                                .on_click(move |_, w, cx| cb(w, cx)),
-                            )
-                        })
-                        .child(
-                            lumen_ui::icon_btn("pv-copy-md", "复制", false, false, pal).on_click(
-                                move |_, _, _| {
-                                    let _ = lumen_platform::clipboard::copy_text_to_clipboard(
-                                        &txt_for_copy,
-                                    );
-                                },
-                            ),
-                        )
-                        .when_some(on_open_external, |d, cb| {
-                            d.child(
-                                lumen_ui::icon_btn("pv-open-md", "外部", false, false, pal)
-                                    .on_click(move |_, w, cx| cb(&p_clone, w, cx)),
-                            )
-                        }),
-                );
+                        .on_click(move |_, w, cx| cb(w, cx)),
+                    )
+                })
+                .when_some(on_open_external, |d, cb| {
+                    d.child(
+                        lumen_ui::icon_btn("pv-open-md", "外部", false, false, pal)
+                            .on_click(move |_, w, cx| cb(&p_clone, w, cx)),
+                    )
+                });
 
             let body_el = if show_source {
                 render_code_lines_box(lines, *truncated, encoding, large, media_max_h, pal, false)
             } else {
                 render_markdown_doc_box(doc, images, large, media_max_h, pal)
             };
+            let boxed = wrap_copy_corner_box(
+                "pv-copy-md",
+                txt_for_copy,
+                large,
+                pal,
+                on_copied.clone(),
+                body_el,
+            );
 
-            div()
-                .flex()
-                .flex_col()
-                .gap(scaled_px(8.0))
-                .child(header_bar)
-                .child(body_el)
-                .into_any_element()
+            if large {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(8.0))
+                    .child(div().flex().justify_end().child(action_controls))
+                    .child(boxed)
+                    .into_any_element()
+            } else {
+                header_right = Some(action_controls.into_any_element());
+                boxed
+            }
         }
         PreviewContent::Code {
             encoding,
@@ -1360,38 +1413,20 @@ pub fn render_preview_body(
             raw_text,
         } => {
             let txt_for_copy = raw_text.clone();
-            div()
-                .flex()
-                .flex_col()
-                .gap(scaled_px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(scaled_px(8.0))
-                        .child(
-                            div()
-                                .text_size(scaled_px(11.0))
-                                .text_color(pal.text_subtle)
-                                .child(if *truncated {
-                                    format!("{encoding} · 已截取前段预览")
-                                } else {
-                                    format!("{encoding} · {} 行", lines.len())
-                                }),
-                        )
-                        .child(
-                            lumen_ui::icon_btn("pv-copy-code", "复制文本", false, false, pal).on_click(
-                                move |_, _, _| {
-                                    let _ = lumen_platform::clipboard::copy_text_to_clipboard(
-                                        &txt_for_copy,
-                                    );
-                                },
-                            ),
-                        ),
-                )
-                .child(render_code_lines_box(lines, *truncated, encoding, large, media_max_h, pal, true))
-                .into_any_element()
+            let meta_lbl = if *truncated {
+                format!("代码 · {encoding} · 前段")
+            } else {
+                format!("代码 · {encoding} · {}行", lines.len())
+            };
+            header_right = Some(subtle_tag(meta_lbl, pal));
+            wrap_copy_corner_box(
+                "pv-copy-code",
+                txt_for_copy,
+                large,
+                pal,
+                on_copied,
+                render_code_lines_box(lines, *truncated, encoding, large, media_max_h, pal, true),
+            )
         }
         PreviewContent::Archive { entries, images } => {
             let file_cnt = entries.iter().filter(|e| !e.is_dir).count();
@@ -1516,7 +1551,7 @@ pub fn render_preview_body(
                         )
                         .child(preview_image_box(
                             focus_img.image.clone(),
-                            scaled_px(hero_h),
+                            Some(scaled_px(hero_h)),
                             scaled_px(4.0),
                             None,
                             img_hooks.map(|h| (state, h, pal)),
@@ -1527,113 +1562,130 @@ pub fn render_preview_body(
                 None
             };
 
+            let arch_controls = div()
+                .flex()
+                .items_center()
+                .gap(scaled_px(4.0))
+                .child(subtle_tag(format!("{file_cnt}文件"), pal))
+                .when_some(on_open_arch, |d, cb| {
+                    d.child(
+                        lumen_ui::icon_btn("pv-enter-arch", "浏览", false, false, pal)
+                            .on_click(move |_, w, cx| cb(&p_open, w, cx)),
+                    )
+                })
+                .when_some(on_extract_arch, |d, cb| {
+                    d.child(
+                        lumen_ui::icon_btn("pv-ext-arch", "解压", false, false, pal)
+                            .on_click(move |_, w, cx| cb(&p_extract, w, cx)),
+                    )
+                });
+
             let list_max_h = if images.is_empty() {
                 media_max_h
             } else {
                 scaled_px(if large { 210.0 } else { 150.0 })
             };
 
-            div()
+            let list_box = div()
+                .id("archive-preview-list")
+                .w_full()
+                .when(large, |d| d.max_h(list_max_h))
+                .when(!large, |d| d.flex_1().min_h_0())
+                .overflow_y_scroll()
+                .rounded(scaled_px(6.0))
+                .bg(pal.input_bg)
+                .border_1()
+                .border_color(pal.line)
+                .p(scaled_px(6.0))
                 .flex()
                 .flex_col()
-                .gap(scaled_px(8.0))
-                .child(
+                .gap(scaled_px(3.0))
+                .children(entries.iter().take(240).map(|ae| {
+                    let icon = if ae.is_dir {
+                        "📁"
+                    } else if is_previewable_archive_image(&ae.full_path) {
+                        "🖼"
+                    } else {
+                        "📄"
+                    };
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(scaled_px(6.0))
+                        .gap(scaled_px(8.0))
+                        .text_size(scaled_px(12.0))
                         .child(
                             div()
                                 .min_w_0()
-                                .text_size(scaled_px(11.5))
-                                .text_color(pal.text_muted)
-                                .truncate()
-                                .child(summary),
-                        )
-                        .child(
-                            div()
+                                .flex_1()
                                 .flex()
                                 .items_center()
-                                .gap(scaled_px(4.0))
-                                .when_some(on_open_arch, |d, cb| {
-                                    d.child(
-                                        lumen_ui::icon_btn("pv-enter-arch", "进入浏览", false, false, pal)
-                                            .on_click(move |_, w, cx| cb(&p_open, w, cx)),
-                                    )
-                                })
-                                .when_some(on_extract_arch, |d, cb| {
-                                    d.child(
-                                        lumen_ui::icon_btn("pv-ext-arch", "解压", false, false, pal)
-                                            .on_click(move |_, w, cx| cb(&p_extract, w, cx)),
-                                    )
-                                }),
-                        ),
-                )
-                .when_some(gallery_el, |d, g| d.child(g))
-                .child(
-                    div()
-                        .id("archive-preview-list")
-                        .max_h(list_max_h)
-                        .overflow_y_scroll()
-                        .rounded(scaled_px(6.0))
-                        .bg(pal.input_bg)
-                        .border_1()
-                        .border_color(pal.line)
-                        .p(scaled_px(6.0))
-                        .flex()
-                        .flex_col()
-                        .gap(scaled_px(3.0))
-                        .children(entries.iter().take(240).map(|ae| {
-                            let icon = if ae.is_dir {
-                                "📁"
-                            } else if is_previewable_archive_image(&ae.full_path) {
-                                "🖼"
-                            } else {
-                                "📄"
-                            };
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(scaled_px(8.0))
-                                .text_size(scaled_px(12.0))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex()
-                                        .items_center()
-                                        .gap(scaled_px(5.0))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(scaled_px(11.0))
-                                                .child(icon),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_color(pal.text)
-                                                .child(ae.full_path.clone()),
-                                        ),
-                                )
+                                .gap(scaled_px(5.0))
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_color(pal.text_subtle)
-                                        .child(if ae.is_dir {
-                                            "文件夹".to_owned()
-                                        } else if ae.size > 0 {
-                                            format_size(ae.size)
-                                        } else {
-                                            "-".to_owned()
-                                        }),
+                                        .text_size(scaled_px(11.0))
+                                        .child(icon),
                                 )
-                        })),
-                )
-                .into_any_element()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(pal.text)
+                                        .child(ae.full_path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(pal.text_subtle)
+                                .child(if ae.is_dir {
+                                    "文件夹".to_owned()
+                                } else if ae.size > 0 {
+                                    format_size(ae.size)
+                                } else {
+                                    "-".to_owned()
+                                }),
+                        )
+                }));
+
+            if large {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(scaled_px(6.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(scaled_px(11.5))
+                                    .text_color(pal.text_muted)
+                                    .truncate()
+                                    .child(summary),
+                            )
+                            .child(arch_controls),
+                    )
+                    .when_some(gallery_el, |d, g| d.child(g))
+                    .child(list_box)
+                    .into_any_element()
+            } else {
+                header_right = Some(arch_controls.into_any_element());
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(8.0))
+                    .when_some(gallery_el, |d, g| d.child(div().flex_shrink_0().child(g)))
+                    .child(list_box)
+                    .into_any_element()
+            }
         }
         PreviewContent::Folder {
             files,
@@ -1699,6 +1751,7 @@ pub fn render_preview_body(
             }
         }
         PreviewContent::BinaryOrFallback { image, note } => {
+            header_right = Some(subtle_tag(entry.category.label_zh().to_owned(), pal));
             let p_clone = entry.path.clone();
             div()
                 .flex()
@@ -1707,7 +1760,7 @@ pub fn render_preview_body(
                 .when_some(image.clone(), |d, ri| {
                     let box_h = if large { scaled_px(320.0) } else { scaled_px(160.0) };
                     let pad = if large { scaled_px(20.0) } else { scaled_px(14.0) };
-                    d.child(preview_image_box(ri, box_h, pad, None, None))
+                    d.child(preview_image_box(ri, Some(box_h), pad, None, None))
                 })
                 .child(
                     div()
@@ -1741,7 +1794,6 @@ pub fn render_preview_body(
     }
 
     let mut rows = vec![
-        ("类型", entry.category.label_zh().to_owned()),
         (
             "大小",
             if entry.is_dir() {
@@ -1777,41 +1829,64 @@ pub fn render_preview_body(
         } else {
             format!("{dim_w} × {dim_h}")
         };
-        rows.insert(1, ("尺寸", val));
+        rows.insert(0, ("尺寸", val));
     }
     if dur_ms > 0 {
-        rows.insert(if dim_w > 0 && dim_h > 0 { 2 } else { 1 }, ("时长", format_duration_ms(dur_ms)));
+        rows.insert(if dim_w > 0 && dim_h > 0 { 1 } else { 0 }, ("时长", format_duration_ms(dur_ms)));
     }
 
     div()
+        .size_full()
         .flex()
         .flex_col()
-        .gap(scaled_px(12.0))
+        .gap(scaled_px(10.0))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(scaled_px(8.0))
                 .child(
                     div()
-                        .text_size(scaled_px(18.0))
-                        .text_color(pal.category_color(entry.category))
-                        .child(pal.category_glyph(entry.category)),
-                )
-                .child(
-                    div()
                         .min_w_0()
-                        .text_size(scaled_px(14.0))
-                        .font_weight(FW_SEMIBOLD)
-                        .text_color(pal.text)
-                        .truncate()
-                        .child(entry.shown_name().to_owned()),
-                ),
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(scaled_px(7.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(scaled_px(17.0))
+                                .text_color(pal.category_color(entry.category))
+                                .child(pal.category_glyph(entry.category)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(scaled_px(14.0))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(entry.shown_name().to_owned()),
+                        ),
+                )
+                .when_some(header_right, |d, r| d.child(div().flex_shrink_0().child(r))),
         )
-        .child(content_block)
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(content_block),
+        )
         .child(lumen_ui::hairline_h(pal))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(scaled_px(3.0))
@@ -1861,7 +1936,8 @@ fn render_code_lines_box(
     div()
         .id("code-preview-scroll")
         .w_full()
-        .max_h(max_h)
+        .when(large, |d| d.max_h(max_h))
+        .when(!large, |d| d.flex_1().min_h_0())
         .overflow_y_scroll()
         .p(scaled_px(8.0))
         .rounded(scaled_px(6.0))
@@ -1873,11 +1949,12 @@ fn render_code_lines_box(
         .flex()
         .flex_col()
         .gap(scaled_px(2.0))
-        .children(lines.iter().take(max_show).map(|line| {
+        .children(lines.iter().take(max_show).enumerate().map(|(li, line)| {
             div()
                 .flex()
                 .items_start()
                 .min_h(scaled_px(17.0))
+                .when(li == 0, |d| d.pr(scaled_px(52.0)))
                 .gap(scaled_px(8.0))
                 .child(
                     div()
@@ -2010,7 +2087,8 @@ fn render_markdown_doc_box(
     div()
         .id("md-preview-scroll")
         .w_full()
-        .max_h(max_h)
+        .when(large, |d| d.max_h(max_h))
+        .when(!large, |d| d.flex_1().min_h_0())
         .overflow_y_scroll()
         .p(scaled_px(if large { 14.0 } else { 10.0 }))
         .rounded(scaled_px(8.0))
@@ -2020,7 +2098,8 @@ fn render_markdown_doc_box(
         .flex()
         .flex_col()
         .gap(scaled_px(if large { 10.0 } else { 8.0 }))
-        .children(doc.blocks.iter().take(max_blocks).map(|blk| match blk {
+        .children(doc.blocks.iter().take(max_blocks).enumerate().map(|(bi, blk)| {
+            let el = match blk {
             MdBlock::Heading { level, spans } => {
                 let (sz, wt) = match level {
                     1 => (if large { 19.0 } else { 16.0 }, gpui::FontWeight::BOLD),
@@ -2231,7 +2310,13 @@ fn render_markdown_doc_box(
                 .my(scaled_px(2.0))
                 .bg(pal.line)
                 .into_any_element(),
-        }))
+        };
+        if bi == 0 {
+            div().w_full().pr(scaled_px(54.0)).child(el).into_any_element()
+        } else {
+            el
+        }
+    }))
         .into_any_element()
 }
 
