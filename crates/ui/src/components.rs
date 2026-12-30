@@ -259,6 +259,7 @@ pub fn empty_state(
         )
         .child(
             div()
+                .text_center()
                 .text_size(scaled_px(12.0))
                 .text_color(pal.text_subtle)
                 .child(subtitle),
@@ -293,6 +294,7 @@ pub fn empty_state_svg(
         )
         .child(
             div()
+                .text_center()
                 .text_size(scaled_px(12.0))
                 .text_color(pal.text_subtle)
                 .child(subtitle),

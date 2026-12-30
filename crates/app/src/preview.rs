@@ -806,7 +806,7 @@ pub fn render_preview_body(
         return lumen_ui::empty_state_svg(
             lumen_ui::UiIcon::Eye,
             "未选择项目",
-            "点击文件可查看详情与预览，按空格全屏快览",
+            "选中文件预览 · 空格全屏",
             None,
             pal,
         )
@@ -832,32 +832,17 @@ pub fn render_preview_body(
             .text_color(pal.danger)
             .child(msg.clone())
             .into_any_element(),
-        PreviewContent::Image { image, width, height } => div()
-            .flex()
-            .flex_col()
-            .gap(scaled_px(8.0))
-            .child(preview_image_box(
-                image.clone(),
-                media_max_h,
-                if large { scaled_px(0.0) } else { scaled_px(4.0) },
-                None,
-                img_hooks.map(|h| (state, h, pal)),
-            ))
-            .when(!large, |d| {
-                d.child(
-                    div()
-                        .text_size(scaled_px(12.0))
-                        .text_color(pal.text_muted)
-                        .child(format!("分辨率：{width} × {height} px")),
-                )
-            })
-            .into_any_element(),
+        PreviewContent::Image { image, .. } => preview_image_box(
+            image.clone(),
+            media_max_h,
+            if large { scaled_px(0.0) } else { scaled_px(4.0) },
+            None,
+            img_hooks.map(|h| (state, h, pal)),
+        ),
         PreviewContent::MediaThumb {
             image,
-            width,
-            height,
             duration_ms,
-            fps_milli,
+            ..
         } => {
             let is_video = entry.category == FileCategory::Video;
             let live_frame = if is_video {
@@ -938,17 +923,7 @@ pub fn render_preview_body(
                     .into_any_element()
             };
 
-            let mut meta_parts = Vec::new();
-            if *width > 0 && *height > 0 {
-                meta_parts.push(format!("{width} × {height}"));
-            }
             let total_ms = state.media.duration_ms.max(*duration_ms);
-            if total_ms > 0 {
-                meta_parts.push(format!("时长 {}", format_duration_ms(total_ms)));
-            }
-            if *fps_milli > 0 {
-                meta_parts.push(format!("{:.2} fps", *fps_milli as f32 / 1000.0));
-            }
             let pos_ms = state.media.position_ms.min(total_ms.max(state.media.position_ms));
             let frac = if total_ms > 0 {
                 (pos_ms as f32 / total_ms as f32).clamp(0.0, 1.0)
@@ -1094,24 +1069,21 @@ pub fn render_preview_body(
                 .gap(scaled_px(8.0))
                 .child(visual_el)
                 .when_some(controls_el, |d, c| d.child(c))
-                .when(!large && !meta_parts.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_size(scaled_px(12.0))
-                            .text_color(pal.text_muted)
-                            .child(meta_parts.join(" · ")),
-                    )
-                })
                 .when_some(on_open_external, |d, cb| {
                     d.child(
-                        lumen_ui::action_button(
-                            "preview-play-ext",
-                            "使用默认播放器打开",
-                            lumen_ui::ButtonTone::Secondary,
-                            false,
-                            pal,
-                        )
-                        .on_click(move |_, window, cx| cb(&p_clone, window, cx)),
+                        div()
+                            .flex()
+                            .justify_start()
+                            .child(
+                                lumen_ui::action_button(
+                                    "preview-play-ext",
+                                    "使用默认播放器打开",
+                                    lumen_ui::ButtonTone::Secondary,
+                                    false,
+                                    pal,
+                                )
+                                .on_click(move |_, window, cx| cb(&p_clone, window, cx)),
+                            ),
                     )
                 })
                 .into_any_element()
@@ -1667,18 +1639,65 @@ pub fn render_preview_body(
             files,
             folders,
             bytes,
-        } => div()
-            .p(scaled_px(10.0))
-            .rounded(scaled_px(8.0))
-            .bg(pal.input_bg)
-            .flex()
-            .flex_col()
-            .gap(scaled_px(4.0))
-            .text_size(scaled_px(12.0))
-            .text_color(pal.text_muted)
-            .child(format!("总大小：{} ({})", format_size(*bytes), format_exact_bytes(*bytes)))
-            .child(format!("包含：{folders} 个子文件夹，{files} 个文件"))
-            .into_any_element(),
+        } => {
+            let summary_card = div()
+                .w_full()
+                .when(large, |d| d.max_w(scaled_px(380.0)))
+                .p(scaled_px(if large { 18.0 } else { 10.0 }))
+                .rounded(scaled_px(10.0))
+                .bg(pal.input_bg)
+                .border_1()
+                .border_color(pal.line)
+                .flex()
+                .flex_col()
+                .gap(scaled_px(5.0))
+                .when(large, |d| {
+                    d.items_center()
+                        .child(lumen_ui::ui_icon(lumen_ui::UiIcon::Folder, 32.0, pal.accent))
+                        .child(
+                            div()
+                                .pt(scaled_px(4.0))
+                                .text_size(scaled_px(14.0))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(format_size(*bytes)),
+                        )
+                })
+                .when(!large, |d| {
+                    d.child(
+                        div()
+                            .text_size(scaled_px(12.0))
+                            .font_weight(FW_MEDIUM)
+                            .text_color(pal.text)
+                            .child(format!("大小：{}", format_size(*bytes))),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(scaled_px(12.0))
+                        .text_color(pal.text_muted)
+                        .child(format!("{folders} 个子文件夹 · {files} 个文件")),
+                )
+                .child(
+                    div()
+                        .text_size(scaled_px(11.0))
+                        .text_color(pal.text_subtle)
+                        .child(format_exact_bytes(*bytes)),
+                );
+
+            if large {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(scaled_px(24.0))
+                    .child(summary_card)
+                    .into_any_element()
+            } else {
+                summary_card.into_any_element()
+            }
+        }
         PreviewContent::BinaryOrFallback { image, note } => {
             let p_clone = entry.path.clone();
             div()
@@ -1698,14 +1717,19 @@ pub fn render_preview_body(
                 )
                 .when_some(on_open_external, |d, cb| {
                     d.child(
-                        lumen_ui::action_button(
-                            "preview-open-ext",
-                            "使用默认软件打开",
-                            lumen_ui::ButtonTone::Secondary,
-                            false,
-                            pal,
-                        )
-                        .on_click(move |_, window, cx| cb(&p_clone, window, cx)),
+                        div()
+                            .flex()
+                            .justify_start()
+                            .child(
+                                lumen_ui::action_button(
+                                    "preview-open-ext",
+                                    "使用默认软件打开",
+                                    lumen_ui::ButtonTone::Secondary,
+                                    false,
+                                    pal,
+                                )
+                                .on_click(move |_, window, cx| cb(&p_clone, window, cx)),
+                            ),
                     )
                 })
                 .into_any_element()
@@ -1731,13 +1755,32 @@ pub fn render_preview_body(
         ),
         ("修改时间", format_timestamp_full_ms(entry.modified_ms)),
     ];
-    if let Some(m) = entry.media {
-        if m.width > 0 && m.height > 0 {
-            rows.insert(1, ("尺寸", format!("{} × {}", m.width, m.height)));
-        }
-        if m.duration_ms > 0 {
-            rows.insert(2, ("时长", format_duration_ms(m.duration_ms)));
-        }
+    let (c_w, c_h, c_dur, c_fps) = match &state.content {
+        PreviewContent::Image { width, height, .. } => (*width, *height, 0u64, 0u32),
+        PreviewContent::MediaThumb {
+            width,
+            height,
+            duration_ms,
+            fps_milli,
+            ..
+        } => (*width, *height, state.media.duration_ms.max(*duration_ms), *fps_milli),
+        _ => (0, 0, 0, 0),
+    };
+    let dim_w = if c_w > 0 { c_w } else { entry.media.map_or(0, |m| m.width) };
+    let dim_h = if c_h > 0 { c_h } else { entry.media.map_or(0, |m| m.height) };
+    let dur_ms = if c_dur > 0 { c_dur } else { entry.media.map_or(0, |m| m.duration_ms) };
+    let fps_milli = if c_fps > 0 { c_fps } else { entry.media.map_or(0, |m| m.fps_milli) };
+
+    if dim_w > 0 && dim_h > 0 {
+        let val = if fps_milli > 0 {
+            format!("{dim_w} × {dim_h} · {:.2} fps", fps_milli as f32 / 1000.0)
+        } else {
+            format!("{dim_w} × {dim_h}")
+        };
+        rows.insert(1, ("尺寸", val));
+    }
+    if dur_ms > 0 {
+        rows.insert(if dim_w > 0 && dim_h > 0 { 2 } else { 1 }, ("时长", format_duration_ms(dur_ms)));
     }
 
     div()

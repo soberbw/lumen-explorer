@@ -137,6 +137,7 @@ pub struct LumenWindow {
     pub tools_menu_open: bool,
     pub filter_bar_open: bool,
     pub shelf_open: bool,
+    pub shelf_forced_open: bool,
     pub toast: Option<ToastMsg>,
     pub bounds_save_pending: bool,
     bounds_armed_at: Instant,
@@ -620,6 +621,7 @@ impl LumenWindow {
             tools_menu_open: false,
             filter_bar_open: false,
             shelf_open: true,
+            shelf_forced_open: false,
             toast: None,
             bounds_save_pending: false,
             bounds_armed_at: Instant::now() + Duration::from_millis(1200),
@@ -3958,11 +3960,21 @@ impl LumenWindow {
                 cx.notify();
             }
             CommandId::ToggleShelf => {
-                if !self.services.settings.preview_open {
+                let has_right = self.active_tab_ref().right.is_some();
+                let is_home = !has_right && self.active_pane().location == Location::Home;
+                let is_gallery =
+                    !has_right && !is_home && self.active_pane().view_mode == ViewMode::Gallery;
+                let auto_hidden_when_empty = is_home || is_gallery;
+
+                if !auto_hidden_when_empty && !self.services.settings.preview_open {
                     self.services.settings.preview_open = true;
                     let _ = self.services.settings.save();
                     self.update_preview_for_selection(cx);
                     self.shelf_open = true;
+                } else if auto_hidden_when_empty {
+                    let currently_open = self.is_shelf_visibly_open();
+                    self.shelf_forced_open = !currently_open;
+                    self.shelf_open = !currently_open;
                 } else {
                     self.shelf_open = !self.shelf_open;
                 }
@@ -4803,6 +4815,20 @@ impl LumenWindow {
                                 this.update_preview_for_selection(cx);
                                 cx.notify();
                             }))
+                            .when(close_vis, |d| {
+                                d.on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.tabs.len() > 1 {
+                                        let rem = this.tabs.remove(i);
+                                        this.closed_tabs.push(rem.left.location);
+                                        if this.active_tab >= this.tabs.len() {
+                                            this.active_tab = this.tabs.len() - 1;
+                                        }
+                                        this.save_session();
+                                        cx.notify();
+                                    }
+                                }))
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -4836,7 +4862,7 @@ impl LumenWindow {
                                         .justify_center()
                                         .text_size(scaled_px(11.0))
                                         .text_color(pal.text_subtle)
-                                        .hover(|s| s.bg(pal.wash_strong).text_color(pal.text))
+                                        .hover(|s| s.bg(pal.wash_strong))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             if this.tabs.len() > 1 {
@@ -4849,7 +4875,7 @@ impl LumenWindow {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child("✕"),
+                                        .child(ui_icon(UiIcon::Close, 9.5, pal.text_subtle)),
                                 )
                             })
                     }))
@@ -4875,11 +4901,9 @@ impl LumenWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(scaled_px(12.0))
-                            .text_color(pal.text_muted)
                             .hover(|s| s.bg(pal.wash))
                             .window_control_area(WindowControlArea::Min)
-                            .child("─"),
+                            .child(ui_icon(UiIcon::WinMin, 12.0, pal.text_muted)),
                     )
                     .child(
                         div()
@@ -4889,11 +4913,13 @@ impl LumenWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(scaled_px(12.0))
-                            .text_color(pal.text_muted)
                             .hover(|s| s.bg(pal.wash))
                             .window_control_area(WindowControlArea::Max)
-                            .child(if is_max { "❐" } else { "□" }),
+                            .child(ui_icon(
+                                if is_max { UiIcon::WinRestore } else { UiIcon::WinMax },
+                                11.5,
+                                pal.text_muted,
+                            )),
                     )
                     .child(
                         div()
@@ -4903,11 +4929,10 @@ impl LumenWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(scaled_px(13.0))
                             .text_color(pal.text_muted)
                             .hover(|s| s.bg(pal.danger).text_color(pal.on_accent))
                             .window_control_area(WindowControlArea::Close)
-                            .child("✕"),
+                            .child(gpui::svg().data(UiIcon::Close.svg_bytes()).size(scaled_px(11.5))),
                     ),
             )
             .into_any_element()
@@ -5442,18 +5467,19 @@ impl LumenWindow {
                         d.child(
                             div()
                                 .id("search-clear-btn")
-                                .px(scaled_px(5.0))
-                                .py(scaled_px(2.0))
+                                .w(scaled_px(18.0))
+                                .h(scaled_px(18.0))
                                 .rounded(scaled_px(4.0))
-                                .text_size(scaled_px(11.0))
-                                .text_color(pal.text_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(pal.wash))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.filter_field.update(cx, |f, cx| f.set_text("", cx));
                                     this.apply_filter_query("", cx);
                                 }))
-                                .child("✕"),
+                                .child(ui_icon(UiIcon::Close, 10.5, pal.text_subtle)),
                         )
                     })
                     .when(is_global_search, |d| {
@@ -5494,7 +5520,7 @@ impl LumenWindow {
                             .items_center()
                             .gap(scaled_px(2.0))
                             .children(view_items.into_iter().map(|(vm, cid, id_s, lbl)| {
-                                let active = view_mode == vm;
+                                let active = cur_loc != Location::Home && view_mode == vm;
                                 div()
                                     .id(id_s)
                                     .h(scaled_px(24.0))
@@ -5640,7 +5666,9 @@ impl LumenWindow {
                         let p = f.path.clone();
                         let p_rm = f.path.clone();
                         let (fav_ic, fav_col) = favorite_place_icon(&f.name, &f.path, pal);
+                        let grp = format!("sb-fav-grp-{i}");
                         div()
+                            .group(grp.clone())
                             .flex()
                             .items_center()
                             .gap(scaled_px(2.0))
@@ -5666,6 +5694,8 @@ impl LumenWindow {
                                     .rounded(scaled_px(4.0))
                                     .text_size(scaled_px(11.0))
                                     .text_color(pal.text_subtle)
+                                    .opacity(0.0)
+                                    .group_hover(grp, |s| s.opacity(1.0))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover).text_color(pal.danger))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -5693,24 +5723,24 @@ impl LumenWindow {
                     )
                     .child(
                         div()
-                            .px(scaled_px(4.0))
+                            .px(scaled_px(2.0))
                             .flex()
                             .flex_wrap()
-                            .gap(scaled_px(4.0))
+                            .gap(scaled_px(3.0))
                             .children(ColorTag::ALL.into_iter().enumerate().map(|(i, tag)| {
                                 let active = cur_loc == Location::Tag(tag);
                                 let cnt = self.services.tags.count_for(tag);
                                 div()
                                     .id(("sb-tag", i))
-                                    .h(scaled_px(24.0))
-                                    .px(scaled_px(7.0))
-                                    .rounded(scaled_px(12.0))
+                                    .h(scaled_px(22.0))
+                                    .px(scaled_px(5.0))
+                                    .rounded(scaled_px(11.0))
                                     .border_1()
                                     .border_color(if active { pal.accent } else { pal.line })
                                     .bg(if active { pal.selection } else { pal.surface })
                                     .flex()
                                     .items_center()
-                                    .gap(scaled_px(5.0))
+                                    .gap(scaled_px(3.5))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -5718,15 +5748,15 @@ impl LumenWindow {
                                     }))
                                     .child(
                                         div()
-                                            .w(scaled_px(8.0))
-                                            .h(scaled_px(8.0))
+                                            .w(scaled_px(6.0))
+                                            .h(scaled_px(6.0))
                                             .rounded_full()
                                             .bg(hex(tag.hex_color())),
                                     )
                                     .child(
                                         div()
                                             .whitespace_nowrap()
-                                            .text_size(scaled_px(11.5))
+                                            .text_size(scaled_px(11.0))
                                             .font_weight(if active { FW_SEMIBOLD } else { FW_MEDIUM })
                                             .text_color(if active { pal.accent } else { pal.text })
                                             .child(tag.label_zh()),
@@ -6267,17 +6297,33 @@ impl LumenWindow {
 
     fn render_home_content(&self, pal: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let favs = self.services.settings.favorites.clone();
+        let workspaces = self.services.settings.workspaces.clone();
         let drives = self.services.drives.clone();
+        let sidebar_hidden = !self.services.settings.sidebar_visible;
+        let idx_stats = self.services.index.stats();
+        let tagged_groups: Vec<(ColorTag, usize)> = ColorTag::ALL
+            .into_iter()
+            .filter_map(|t| {
+                let c = self.services.tags.count_for(t);
+                (c > 0).then_some((t, c))
+            })
+            .collect();
         let hover = pal.wash;
 
-        div()
-            .id("home-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .p(scaled_px(20.0))
+        let idx_sub = if idx_stats.indexing {
+            format!("v{} · 正在建立全盘索引（{} 项）…", lumen_platform::updater::CURRENT_VERSION, idx_stats.total_items)
+        } else if idx_stats.total_items > 0 {
+            format!("v{} · 全盘已索引 {} 条文件", lumen_platform::updater::CURRENT_VERSION, idx_stats.total_items)
+        } else {
+            format!("v{} · 极简高性能文件资源管理器", lumen_platform::updater::CURRENT_VERSION)
+        };
+
+        let inner = div()
+            .w_full()
+            .max_w(scaled_px(820.0))
             .flex()
             .flex_col()
-            .gap(scaled_px(18.0))
+            .gap(scaled_px(22.0))
             .child(
                 div()
                     .flex()
@@ -6286,19 +6332,31 @@ impl LumenWindow {
                     .gap(scaled_px(12.0))
                     .child(
                         div()
-                            .text_size(scaled_px(20.0))
-                            .font_weight(FW_SEMIBOLD)
-                            .text_color(pal.text)
-                            .child("Lumen 文件空间"),
+                            .flex()
+                            .flex_col()
+                            .gap(scaled_px(3.0))
+                            .child(
+                                div()
+                                    .text_size(scaled_px(22.0))
+                                    .font_weight(FW_SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child("Lumen"),
+                            )
+                            .child(
+                                div()
+                                    .font_features(ui_font_features())
+                                    .text_size(scaled_px(12.0))
+                                    .text_color(pal.text_subtle)
+                                    .child(idx_sub),
+                            ),
                     )
                     .child({
                         let is_def = is_registered_as_default_explorer();
                         div().flex_shrink_0().child(
-                            action_button(
+                            toolbar_chip(
                                 "hm-def-exp",
-                                if is_def { "✓ 默认资源管理器（点击还原）" } else { "设为默认资源管理器" },
-                                if is_def { ButtonTone::Secondary } else { ButtonTone::Primary },
-                                false,
+                                if is_def { "✓ 已设为默认资源管理器" } else { "设为默认资源管理器" },
+                                is_def,
                                 pal,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -6321,53 +6379,100 @@ impl LumenWindow {
             )
             .child(
                 div()
+                    .id("hm-search-launch")
+                    .w_full()
+                    .h(scaled_px(40.0))
+                    .px(scaled_px(14.0))
+                    .rounded(scaled_px(9.0))
+                    .bg(pal.input_bg)
+                    .border_1()
+                    .border_color(pal.line)
                     .flex()
-                    .flex_col()
-                    .gap(scaled_px(8.0))
-                    .child(
-                        div()
-                            .text_size(scaled_px(13.0))
-                            .font_weight(FW_SEMIBOLD)
-                            .text_color(pal.text_muted)
-                            .child("常用位置"),
-                    )
+                    .items_center()
+                    .justify_between()
+                    .gap(scaled_px(10.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.execute_command(CommandId::FocusFilter, window, cx);
+                    }))
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
-                            .gap(scaled_px(10.0))
-                            .children(favs.into_iter().enumerate().map(|(i, fav)| {
-                                let p = fav.path.clone();
-                                let (fav_ic, fav_col) = favorite_place_icon(&fav.name, &fav.path, pal);
+                            .items_center()
+                            .gap(scaled_px(9.0))
+                            .child(ui_icon(UiIcon::Search, 14.0, pal.text_subtle))
+                            .child(
                                 div()
-                                    .id(("hm-fav", i))
-                                    .px(scaled_px(14.0))
-                                    .py(scaled_px(10.0))
-                                    .rounded(scaled_px(8.0))
-                                    .bg(pal.input_bg)
-                                    .border_1()
-                                    .border_color(pal.line)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover))
-                                    .active(|s| s.opacity(0.86))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.navigate_active(Location::Path(p.clone()), true, cx);
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .gap(scaled_px(8.0))
-                                    .child(ui_icon(fav_ic, 16.0, fav_col))
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(scaled_px(13.0))
-                                            .font_weight(FW_MEDIUM)
-                                            .text_color(pal.text)
-                                            .child(fav.name),
-                                    )
-                            })),
+                                    .text_size(scaled_px(13.0))
+                                    .text_color(pal.text_muted)
+                                    .child("搜索全盘文件名或中文拼音首字母…"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(scaled_px(6.0))
+                            .py(scaled_px(2.0))
+                            .rounded(scaled_px(4.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.line)
+                            .text_size(scaled_px(11.0))
+                            .text_color(pal.text_subtle)
+                            .child("Ctrl+K"),
                     ),
             )
+            .when(sidebar_hidden, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(scaled_px(8.0))
+                        .child(
+                            div()
+                                .text_size(scaled_px(12.5))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child("常用位置"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(scaled_px(8.0))
+                                .children(favs.into_iter().enumerate().map(|(i, fav)| {
+                                    let p = fav.path.clone();
+                                    let (fav_ic, fav_col) = favorite_place_icon(&fav.name, &fav.path, pal);
+                                    div()
+                                        .id(("hm-fav", i))
+                                        .px(scaled_px(12.0))
+                                        .py(scaled_px(8.0))
+                                        .rounded(scaled_px(8.0))
+                                        .bg(pal.input_bg)
+                                        .border_1()
+                                        .border_color(pal.line)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .active(|s| s.opacity(0.86))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.navigate_active(Location::Path(p.clone()), true, cx);
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .gap(scaled_px(8.0))
+                                        .child(ui_icon(fav_ic, 15.0, fav_col))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(scaled_px(13.0))
+                                                .font_weight(FW_MEDIUM)
+                                                .text_color(pal.text)
+                                                .child(fav.name),
+                                        )
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -6375,7 +6480,7 @@ impl LumenWindow {
                     .gap(scaled_px(8.0))
                     .child(
                         div()
-                            .text_size(scaled_px(13.0))
+                            .text_size(scaled_px(12.5))
                             .font_weight(FW_SEMIBOLD)
                             .text_color(pal.text_muted)
                             .child("此电脑"),
@@ -6392,11 +6497,12 @@ impl LumenWindow {
                                 } else {
                                     0.0
                                 };
+                                let used_pct = (ratio * 100.0).round() as u32;
                                 div()
                                     .id(("hm-drv", i))
-                                    .w(scaled_px(240.0))
-                                    .p(scaled_px(12.0))
-                                    .rounded(scaled_px(8.0))
+                                    .w(scaled_px(266.0))
+                                    .p(scaled_px(14.0))
+                                    .rounded(scaled_px(9.0))
                                     .bg(pal.input_bg)
                                     .border_1()
                                     .border_color(pal.line)
@@ -6408,14 +6514,31 @@ impl LumenWindow {
                                     }))
                                     .flex()
                                     .flex_col()
-                                    .gap(scaled_px(8.0))
+                                    .gap(scaled_px(9.0))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
+                                            .justify_between()
                                             .gap(scaled_px(8.0))
-                                            .child(ui_icon(UiIcon::Drive, 15.0, pal.text_muted))
-                                            .child(div().min_w_0().flex_1().truncate().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child(d.display_name())),
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(scaled_px(8.0))
+                                                    .child(ui_icon(UiIcon::Drive, 15.0, pal.text_muted))
+                                                    .child(div().min_w_0().flex_1().truncate().text_size(scaled_px(13.0)).font_weight(FW_SEMIBOLD).text_color(pal.text).child(d.display_name())),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_features(ui_font_features())
+                                                    .flex_shrink_0()
+                                                    .text_size(scaled_px(11.0))
+                                                    .text_color(if ratio > 0.9 { pal.danger } else { pal.text_subtle })
+                                                    .child(format!("{used_pct}%")),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -6437,7 +6560,7 @@ impl LumenWindow {
                                             .text_size(scaled_px(11.0))
                                             .text_color(pal.text_muted)
                                             .child(format!(
-                                                "可用 {} / {}",
+                                                "可用 {} · 共 {}",
                                                 format_size(d.free_bytes),
                                                 format_size(d.total_bytes),
                                             )),
@@ -6445,6 +6568,126 @@ impl LumenWindow {
                             })),
                     ),
             )
+            .when(!workspaces.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(scaled_px(8.0))
+                        .child(
+                            div()
+                                .text_size(scaled_px(12.5))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child("工作区"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(scaled_px(8.0))
+                                .children(workspaces.into_iter().enumerate().map(|(i, ws)| {
+                                    let ws_c = ws.clone();
+                                    div()
+                                        .id(("hm-ws", i))
+                                        .px(scaled_px(12.0))
+                                        .py(scaled_px(8.0))
+                                        .rounded(scaled_px(8.0))
+                                        .bg(pal.input_bg)
+                                        .border_1()
+                                        .border_color(pal.line)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.load_workspace(&ws_c, cx);
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .gap(scaled_px(7.0))
+                                        .child(ui_icon(UiIcon::Star, 14.0, pal.accent))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(scaled_px(13.0))
+                                                .font_weight(FW_MEDIUM)
+                                                .text_color(pal.text)
+                                                .child(ws.name),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            .when(!tagged_groups.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(scaled_px(8.0))
+                        .child(
+                            div()
+                                .text_size(scaled_px(12.5))
+                                .font_weight(FW_SEMIBOLD)
+                                .text_color(pal.text_muted)
+                                .child("已标记文件"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(scaled_px(8.0))
+                                .children(tagged_groups.into_iter().enumerate().map(|(i, (tag, cnt))| {
+                                    div()
+                                        .id(("hm-tag", i))
+                                        .px(scaled_px(10.0))
+                                        .py(scaled_px(6.0))
+                                        .rounded(scaled_px(7.0))
+                                        .bg(pal.input_bg)
+                                        .border_1()
+                                        .border_color(pal.line)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.navigate_active(Location::Tag(tag), true, cx);
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .gap(scaled_px(6.0))
+                                        .child(
+                                            div()
+                                                .w(scaled_px(8.0))
+                                                .h(scaled_px(8.0))
+                                                .rounded_full()
+                                                .bg(hex(tag.hex_color())),
+                                        )
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(scaled_px(12.0))
+                                                .text_color(pal.text)
+                                                .child(format!("{} · {cnt} 项", tag.label_zh())),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .pt(scaled_px(4.0))
+                    .text_size(scaled_px(11.5))
+                    .text_color(pal.text_subtle)
+                    .child("Ctrl+F 当前筛选 · Space 空格快览 · Ctrl+\\ 双栏并排 · Alt+S 文件暂存架 · Ctrl+Shift+P 命令面板"),
+            );
+
+        div()
+            .id("home-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .px(scaled_px(32.0))
+            .py(scaled_px(34.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(inner)
             .into_any_element()
     }
 
@@ -6796,7 +7039,7 @@ impl LumenWindow {
                             .border_color(if is_cursor {
                                 pal_copy.selection_border
                             } else {
-                                row_bg
+                                gpui::transparent_black()
                             })
                             .flex()
                             .items_center()
@@ -7456,7 +7699,7 @@ impl LumenWindow {
             meta_parts.push(format_timestamp_ms(e.modified_ms));
 
             div()
-                .h(scaled_px(40.0))
+                .h(scaled_px(36.0))
                 .px(scaled_px(16.0))
                 .border_b_1()
                 .border_color(pal.line)
@@ -7600,8 +7843,8 @@ impl LumenWindow {
                     d.child(
                         div()
                             .text_size(scaled_px(12.0))
-                            .text_color(pal.text_muted)
-                            .child("滚轮放大细节 · 按 ← / → 切换 · 按空格全屏快览"),
+                            .text_color(pal.text_subtle)
+                            .child("← / → 切换 · 空格全屏"),
                     )
                 })
                 .into_any_element()
@@ -7631,7 +7874,7 @@ impl LumenWindow {
             .child(
                 div()
                     .id(("gallery-strip", if side == PaneSide::Left { 0usize } else { 1 }))
-                    .h(scaled_px(94.0))
+                    .h(scaled_px(88.0))
                     .w_full()
                     .flex_shrink_0()
                     .bg(pal.sidebar)
@@ -7656,7 +7899,7 @@ impl LumenWindow {
                     .py(scaled_px(6.0))
                     .flex()
                     .items_center()
-                    .gap(scaled_px(8.0))
+                    .gap(scaled_px(6.0))
                     .children(
                         entries
                             .iter()
@@ -7677,8 +7920,8 @@ impl LumenWindow {
                         div()
                             .id(("gal-tile", idx))
                             .relative()
-                            .w(scaled_px(76.0))
-                            .h(scaled_px(80.0))
+                            .w(scaled_px(74.0))
+                            .h(scaled_px(74.0))
                             .flex_shrink_0()
                             .p(scaled_px(4.0))
                             .rounded(scaled_px(6.0))
@@ -8165,101 +8408,6 @@ impl LumenWindow {
                     .into_any_element(),
             );
         } else if has_sel {
-            let tag_paths: Vec<PathBuf> = menu.target_entries.iter().map(|e| e.path.clone()).collect();
-            let any_tagged = tag_paths
-                .iter()
-                .any(|p| !self.services.tags.tags_for(p).is_empty());
-            items.push(
-                div()
-                    .px(scaled_px(10.0))
-                    .py(scaled_px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(scaled_px(5.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(scaled_px(11.0))
-                                    .text_color(pal.text_subtle)
-                                    .child("彩色标签"),
-                            )
-                            .when(any_tagged, |d| {
-                                let clr_paths = tag_paths.clone();
-                                d.child(
-                                    div()
-                                        .id("cm-tag-clr")
-                                        .px(scaled_px(5.0))
-                                        .py(scaled_px(1.0))
-                                        .rounded(scaled_px(4.0))
-                                        .text_size(scaled_px(10.0))
-                                        .text_color(pal.text_muted)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(pal.wash).text_color(pal.danger))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.services.tags.clear_tags_many(&clr_paths);
-                                            this.services.sync_tags_snap();
-                                            let _ = this.services.tags.save(&SharedServices::tags_file_path());
-                                            this.context_menu = None;
-                                            cx.notify();
-                                        }))
-                                        .child("清除"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(scaled_px(4.0))
-                            .children(ColorTag::ALL.into_iter().enumerate().map(|(ti, tag)| {
-                                let all_have = tag_paths
-                                    .iter()
-                                    .all(|p| self.services.tags.has_tag(p, tag));
-                                let tp = tag_paths.clone();
-                                div()
-                                    .id(("cm-tag", ti))
-                                    .w(scaled_px(20.0))
-                                    .h(scaled_px(20.0))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .border_1()
-                                    .border_color(if all_have { pal.text } else { pal.elevated })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(pal.wash))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let added = this.services.tags.toggle_tag_many(&tp, tag);
-                                        this.services.sync_tags_snap();
-                                        let _ = this.services.tags.save(&SharedServices::tags_file_path());
-                                        this.context_menu = None;
-                                        this.push_toast(
-                                            if added {
-                                                format!("已添加{}标签", tag.label_zh())
-                                            } else {
-                                                format!("已取消{}标签", tag.label_zh())
-                                            },
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(scaled_px(13.0))
-                                            .h(scaled_px(13.0))
-                                            .rounded_full()
-                                            .bg(hex(tag.hex_color())),
-                                    )
-                            })),
-                    )
-                    .into_any_element(),
-            );
-            items.push(hairline_h(pal).into_any_element());
             if let Some(ref s) = single {
                 let s_open = s.clone();
                 items.push(
@@ -8322,8 +8470,8 @@ impl LumenWindow {
                             .into_any_element(),
                     );
                 }
+                items.push(hairline_h(pal).into_any_element());
             }
-            items.push(hairline_h(pal).into_any_element());
             items.push(
                 row_with_key("cm-copy", "复制", "Ctrl+C", false)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -8411,6 +8559,89 @@ impl LumenWindow {
                         .into_any_element(),
                 );
             }
+            items.push(hairline_h(pal).into_any_element());
+            let tag_paths: Vec<PathBuf> = menu.target_entries.iter().map(|e| e.path.clone()).collect();
+            let any_tagged = tag_paths
+                .iter()
+                .any(|p| !self.services.tags.tags_for(p).is_empty());
+            items.push(
+                div()
+                    .px(scaled_px(8.0))
+                    .py(scaled_px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(scaled_px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(scaled_px(4.0))
+                            .children(ColorTag::ALL.into_iter().enumerate().map(|(ti, tag)| {
+                                let all_have = tag_paths
+                                    .iter()
+                                    .all(|p| self.services.tags.has_tag(p, tag));
+                                let tp = tag_paths.clone();
+                                div()
+                                    .id(("cm-tag", ti))
+                                    .w(scaled_px(19.0))
+                                    .h(scaled_px(19.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_1()
+                                    .border_color(if all_have { pal.text } else { pal.elevated })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.wash))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let added = this.services.tags.toggle_tag_many(&tp, tag);
+                                        this.services.sync_tags_snap();
+                                        let _ = this.services.tags.save(&SharedServices::tags_file_path());
+                                        this.context_menu = None;
+                                        this.push_toast(
+                                            if added {
+                                                format!("已添加{}标签", tag.label_zh())
+                                            } else {
+                                                format!("已取消{}标签", tag.label_zh())
+                                            },
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(scaled_px(12.0))
+                                            .h(scaled_px(12.0))
+                                            .rounded_full()
+                                            .bg(hex(tag.hex_color())),
+                                    )
+                            })),
+                    )
+                    .when(any_tagged, |d| {
+                        let clr_paths = tag_paths.clone();
+                        d.child(
+                            div()
+                                .id("cm-tag-clr")
+                                .px(scaled_px(4.0))
+                                .py(scaled_px(1.0))
+                                .rounded(scaled_px(4.0))
+                                .text_size(scaled_px(10.5))
+                                .text_color(pal.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.wash).text_color(pal.danger))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.services.tags.clear_tags_many(&clr_paths);
+                                    this.services.sync_tags_snap();
+                                    let _ = this.services.tags.save(&SharedServices::tags_file_path());
+                                    this.context_menu = None;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        )
+                    })
+                    .into_any_element(),
+            );
             items.push(hairline_h(pal).into_any_element());
             items.push(
                 row_with_key("cm-prop", "属性与校验", "Alt+Enter", false)
@@ -8527,6 +8758,19 @@ impl LumenWindow {
         )
     }
 
+    fn is_shelf_visibly_open(&self) -> bool {
+        let has_right = self.active_tab_ref().right.is_some();
+        let is_home = !has_right && self.active_pane().location == Location::Home;
+        let is_gallery = !has_right && !is_home && self.active_pane().view_mode == ViewMode::Gallery;
+        let shelf_non_empty = !self.services.shelf.is_empty();
+
+        if is_home || is_gallery {
+            (self.shelf_open && shelf_non_empty) || self.shelf_forced_open
+        } else {
+            self.services.settings.preview_open && self.shelf_open
+        }
+    }
+
     fn render_tools_dropdown(&self, pal: &ThemePalette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.tools_menu_open {
             return None;
@@ -8534,24 +8778,26 @@ impl LumenWindow {
         let hover = pal.wash;
         let preview_on = self.services.settings.preview_open;
         let is_dual = self.active_tab_ref().right.is_some();
-        let mut items: Vec<(CommandId, &str)> = vec![
-            (
-                CommandId::ToggleDualPane,
-                if is_dual { "关闭双栏并排 (Ctrl+\\)" } else { "开启双栏并排 (Ctrl+\\)" },
-            ),
+        let compare_on = self.active_tab_ref().compare_active;
+        let shelf_shown = self.is_shelf_visibly_open();
+
+        // (cmd, label, shortcut_hint, toggle_state: None = action, Some(bool) = checkbox state)
+        let mut items: Vec<Option<(CommandId, &'static str, &'static str, Option<bool>)>> = vec![
+            Some((CommandId::ToggleDualPane, "双栏并排", "Ctrl+\\", Some(is_dual))),
         ];
         if is_dual {
-            items.push((CommandId::ToggleComparePanes, "双栏目录对比 (Alt+C)"));
+            items.push(Some((CommandId::ToggleComparePanes, "双栏目录对比", "Alt+C", Some(compare_on))));
         }
         items.extend([
-            (
-                CommandId::TogglePreviewPane,
-                if preview_on { "隐藏右侧预览 (Alt+P)" } else { "显示右侧预览 (Alt+P)" },
-            ),
-            (CommandId::ToggleShelf, "文件暂存架 (Alt+S)"),
-            (CommandId::BatchRename, "批量重命名 (Ctrl+R)"),
-            (CommandId::AnalyzeSpace, "磁盘空间分析"),
-            (CommandId::OpenInTerminal, "打开终端 (Alt+T)"),
+            Some((CommandId::TogglePreviewPane, "右侧预览栏", "Alt+P", Some(preview_on))),
+            Some((CommandId::ToggleShelf, "文件暂存架", "Alt+S", Some(shelf_shown))),
+            None,
+            Some((CommandId::BatchRename, "批量重命名", "Ctrl+R", None)),
+            Some((CommandId::AnalyzeSpace, "磁盘空间分析", "", None)),
+            Some((CommandId::FindDuplicates, "查找重复文件", "", None)),
+            Some((CommandId::SaveWorkspace, "保存当前工作区", "", None)),
+            None,
+            Some((CommandId::OpenInTerminal, "打开终端", "Alt+T", None)),
         ]);
         Some(
             div()
@@ -8566,9 +8812,9 @@ impl LumenWindow {
                     div()
                         .id("tools-menu")
                         .absolute()
-                        .right(scaled_px(44.0))
-                        .top(scaled_px(82.0))
-                        .w(scaled_px(208.0))
+                        .right(scaled_px(46.0))
+                        .top(scaled_px(80.0))
+                        .w(scaled_px(224.0))
                         .p(scaled_px(5.0))
                         .rounded(scaled_px(8.0))
                         .bg(pal.elevated)
@@ -8578,24 +8824,62 @@ impl LumenWindow {
                         .flex_col()
                         .gap(scaled_px(2.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(items.into_iter().enumerate().map(|(i, (cid, lbl))| {
-                            div()
-                                .id(("tm", i))
-                                .h(scaled_px(30.0))
-                                .px(scaled_px(10.0))
-                                .rounded(scaled_px(5.0))
-                                .flex()
-                                .items_center()
-                                .whitespace_nowrap()
-                                .text_size(scaled_px(12.5))
-                                .text_color(pal.text)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.tools_menu_open = false;
-                                    this.execute_command(cid, window, cx);
-                                }))
-                                .child(lbl)
+                        .children(items.into_iter().enumerate().map(|(i, opt)| match opt {
+                            None => div().py(scaled_px(2.0)).child(hairline_h(pal)).into_any_element(),
+                            Some((cid, lbl, key_hint, checked)) => {
+                                let is_on = checked == Some(true);
+                                div()
+                                    .id(("tm", i))
+                                    .h(scaled_px(30.0))
+                                    .px(scaled_px(8.0))
+                                    .rounded(scaled_px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(scaled_px(8.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.tools_menu_open = false;
+                                        this.execute_command(cid, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(scaled_px(6.0))
+                                            .child(
+                                                div()
+                                                    .w(scaled_px(14.0))
+                                                    .h(scaled_px(14.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(is_on, |d| {
+                                                        d.child(ui_icon(UiIcon::Check, 12.0, pal.accent))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(scaled_px(12.5))
+                                                    .font_weight(if is_on { FW_MEDIUM } else { gpui::FontWeight::NORMAL })
+                                                    .text_color(if is_on { pal.accent } else { pal.text })
+                                                    .child(lbl),
+                                            ),
+                                    )
+                                    .when(!key_hint.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(scaled_px(11.0))
+                                                .text_color(pal.text_subtle)
+                                                .child(key_hint),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }
                         }))
                         .with_animation(
                             "tools-menu-enter",
@@ -8609,6 +8893,7 @@ impl LumenWindow {
 
     fn render_status_bar(&self, pal: &ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let pane = self.active_pane();
+        let is_home = pane.location == Location::Home;
         let total = pane.visible_entries.len();
         let sel = pane.selected_entries();
         let sel_bytes: u64 = sel.iter().filter(|e| !e.is_dir()).map(|e| e.size).sum();
@@ -8637,7 +8922,11 @@ impl LumenWindow {
                     .flex()
                     .items_center()
                     .gap(scaled_px(12.0))
-                    .child(div().whitespace_nowrap().child(format!("共 {total} 项")))
+                    .child(div().whitespace_nowrap().child(if is_home {
+                        format!("{} 个磁盘", self.services.drives.len())
+                    } else {
+                        format!("共 {total} 项")
+                    }))
                     .when(!sel.is_empty(), |d| {
                         d.child(div().whitespace_nowrap().child(format!(
                             "已选 {} 项{}",
@@ -8837,9 +9126,11 @@ impl gpui::Render for LumenWindow {
         let has_right_pane = self.active_tab_ref().right.is_some();
         let preview_on = self.services.settings.preview_open;
         let shelf_on = self.shelf_open;
+        let is_home = !has_right_pane && self.active_pane().location == Location::Home;
         let active_vm = self.active_pane().view_mode;
         let active_is_fs = matches!(self.active_pane().location, Location::Path(_));
         let active_cols_len = self.active_pane().columns.len().max(1);
+        let shelf_non_empty = !self.services.shelf.is_empty();
 
         let sidebar_px = if sidebar_on {
             self.services.settings.sidebar_width * scale_factor
@@ -8847,22 +9138,31 @@ impl gpui::Render for LumenWindow {
             0.0
         };
 
-        // In Gallery mode, the large hero preview already occupies center stage, so only show a
-        // compact right drawer when File Shelf is open; in Columns mode, scale preview width
-        // dynamically by column depth (Finder-style: wide when shallow, compact when deep).
-        let show_side_preview = preview_on && (!(!has_right_pane && active_vm == ViewMode::Gallery));
+        // Home hides the empty preview pane unless items are staged; Gallery gives hero preview
+        // full width when shelf is empty; Columns caps shallow-depth preview width sensibly so
+        // 1-column views don't leave a 1000px empty slab.
+        let show_side_preview =
+            preview_on && !is_home && !(!has_right_pane && active_vm == ViewMode::Gallery);
         let show_gallery_shelf_only =
-            !has_right_pane && active_vm == ViewMode::Gallery && shelf_on;
+            !show_side_preview && (is_home || (!has_right_pane && active_vm == ViewMode::Gallery))
+                && ((shelf_on && shelf_non_empty) || self.shelf_forced_open);
 
         let preview_w_logical = if show_gallery_shelf_only {
-            204.0
+            212.0
         } else if show_side_preview {
             if !has_right_pane && active_vm == ViewMode::Columns && active_is_fs {
                 let workspace_w = ((vp_w - sidebar_px) / scale_factor).max(520.0);
                 let min_p = 216.0f32;
-                let max_p = (workspace_w - 232.0).max(min_p);
-                let auto_p = (workspace_w - (active_cols_len as f32) * 232.0).clamp(248.0, max_p);
-                (auto_p + self.columns_preview_offset).clamp(min_p, max_p)
+                let hard_cap = match self.preview.content {
+                    PreviewContent::Empty | PreviewContent::Folder { .. } => {
+                        (workspace_w * 0.36).clamp(240.0, 420.0)
+                    }
+                    _ => (workspace_w * 0.54).clamp(320.0, 620.0),
+                };
+                let auto_max = (workspace_w - 232.0).min(hard_cap).max(min_p);
+                let manual_max = (workspace_w - 232.0).max(min_p);
+                let auto_p = (workspace_w - (active_cols_len as f32) * 232.0).clamp(248.0, auto_max);
+                (auto_p + self.columns_preview_offset).clamp(min_p, manual_max)
             } else {
                 self.services.settings.preview_width.clamp(216.0, 760.0)
             }
@@ -8899,7 +9199,7 @@ impl gpui::Render for LumenWindow {
             let hover_shelf = pal.wash;
 
             let shelf_is_empty = shelf_items.is_empty();
-            let shelf_dock_h = if shelf_is_empty { 86.0 } else { 210.0 };
+            let shelf_dock_h = if shelf_is_empty { 72.0 } else { 200.0 };
             let docked_shelf = if shelf_on {
                 let drag_accent = pal.accent;
                 let drag_wash = pal.accent_soft;
@@ -8960,48 +9260,51 @@ impl gpui::Render for LumenWindow {
                                         format!("文件暂存架 ({})", shelf_items.len())
                                     }),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(scaled_px(4.0))
-                                    .child(
-                                        icon_btn("shelf-add-sel", "+ 加入选中", false, !can_stage, &pal).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                let sel = this.active_pane().selected_entries();
-                                                let mut added = 0usize;
-                                                for e in sel {
-                                                    if !this.services.shelf.contains(&e.path) {
-                                                        this.services.shelf.push(e.path);
-                                                        added += 1;
-                                                    }
-                                                }
-                                                if added > 0 {
-                                                    this.push_toast(format!("已加入 {added} 项到暂存架"), cx);
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .when(!shelf_items.is_empty(), |d| {
-                                        d.child(
-                                            icon_btn("shelf-clr", "清空", false, false, &pal).on_click(
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(scaled_px(4.0))
+                                        .when(can_stage, |d| {
+                                            d.child(
+                                                icon_btn("shelf-add-sel", "+ 加入选中", false, false, &pal).on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let sel = this.active_pane().selected_entries();
+                                                        let mut added = 0usize;
+                                                        for e in sel {
+                                                            if !this.services.shelf.contains(&e.path) {
+                                                                this.services.shelf.push(e.path);
+                                                                added += 1;
+                                                            }
+                                                        }
+                                                        if added > 0 {
+                                                            this.push_toast(format!("已加入 {added} 项到暂存架"), cx);
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            )
+                                        })
+                                        .when(!shelf_items.is_empty(), |d| {
+                                            d.child(
+                                                icon_btn("shelf-clr", "清空", false, false, &pal).on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.services.shelf.clear();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            )
+                                        })
+                                        .child(
+                                            icon_btn("shelf-collapse", "▾", false, false, &pal).on_click(
                                                 cx.listener(|this, _, _, cx| {
-                                                    this.services.shelf.clear();
+                                                    this.shelf_open = false;
+                                                    this.shelf_forced_open = false;
                                                     cx.notify();
                                                 }),
                                             ),
-                                        )
-                                    })
-                                    .child(
-                                        icon_btn("shelf-collapse", "▾", false, false, &pal).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.shelf_open = false;
-                                                cx.notify();
-                                            }),
                                         ),
-                                    ),
-                            ),
+                                ),
                     )
                     .child(if shelf_items.is_empty() {
                         div()
@@ -9020,11 +9323,8 @@ impl gpui::Render for LumenWindow {
                             .child(
                                 div()
                                     .text_center()
-                                    .child(if show_gallery_shelf_only {
-                                        "拖入文件或点「+ 加入选中」\n暂存跨目录移动"
-                                    } else {
-                                        "拖入文件、右键或点「+ 加入选中」暂存跨目录移动"
-                                    }),
+                                    .whitespace_nowrap()
+                                    .child("拖入文件暂存移动"),
                             )
                             .into_any_element()
                     } else {
@@ -9389,7 +9689,7 @@ impl gpui::Render for LumenWindow {
                                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
                                             if ev.click_count >= 2 {
-                                                this.services.settings.sidebar_width = 214.0;
+                                                this.services.settings.sidebar_width = 218.0;
                                                 let _ = this.services.settings.save();
                                             } else {
                                                 this.splitter = Some(ActiveSplitter {
@@ -9567,7 +9867,7 @@ fn location_breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
             out
         }
         Location::Path(path) => {
-            let mut out = vec![("主页".into(), Location::Home)];
+            let mut out: Vec<(String, Location)> = Vec::new();
             let mut acc = PathBuf::new();
             for comp in path.components() {
                 acc.push(comp.as_os_str());
@@ -9583,6 +9883,9 @@ fn location_breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
                 let clean = lbl.trim_end_matches('\\');
                 let shown = if clean.is_empty() { lbl.clone() } else { clean.to_owned() };
                 out.push((shown, Location::Path(acc.clone())));
+            }
+            if out.is_empty() {
+                out.push(("此电脑".into(), Location::Home));
             }
             out
         }

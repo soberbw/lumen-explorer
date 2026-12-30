@@ -237,6 +237,7 @@ impl GlobalIndex {
     pub fn stats(&self) -> IndexStats {
         let guard = self.inner.read();
         let active_nodes = guard.nodes.iter().filter(|n| !n.removed).count();
+        let is_indexing = self.indexing.load(Ordering::Relaxed);
         IndexStats {
             total_items: if active_nodes > 0 {
                 active_nodes
@@ -244,9 +245,13 @@ impl GlobalIndex {
                 self.indexed_count.load(Ordering::Relaxed)
             },
             unique_names: guard.names.len(),
-            indexing: self.indexing.load(Ordering::Relaxed),
+            indexing: is_indexing,
             last_build_ms: guard.last_build_ms,
-            message: guard.message.clone(),
+            message: if is_indexing {
+                "正在后台建立索引…".into()
+            } else {
+                guard.message.clone()
+            },
         }
     }
 

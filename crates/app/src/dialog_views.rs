@@ -15,7 +15,7 @@ use lumen_ui::{ButtonTone, action_button, hairline_h, switch_control, toolbar_ch
 
 use crate::commands::{COMMANDS, CommandId};
 use crate::dialogs::{DialogKind, recompute_batch_rename};
-use crate::preview::render_preview_body;
+use crate::preview::{PreviewContent, render_preview_body};
 use crate::window::LumenWindow;
 
 fn setting_section_label(title: &str, pal: &ThemePalette) -> gpui::Div {
@@ -129,6 +129,15 @@ pub fn render_active_dialog(
                 Some(pdf_next),
                 Some(open_ext),
             );
+            let can_zoom = matches!(
+                win.preview.content,
+                PreviewContent::Image { .. } | PreviewContent::Pdf { .. }
+            );
+            let ql_hint = if can_zoom {
+                "滚轮缩放 · 拖拽细节 · 双击还原 · ← / → 切换 · 空格或 Esc 关闭"
+            } else {
+                "← / → 切换 · 空格或 Esc 关闭"
+            };
             let el = div()
                 .flex()
                 .flex_col()
@@ -144,7 +153,7 @@ pub fn render_active_dialog(
                             div()
                                 .text_size(scaled_px(12.0))
                                 .text_color(pal.text_subtle)
-                                .child("滚轮缩放 · 拖拽细节 · 双击还原 · ← / → 切换 · 空格或 Esc 关闭"),
+                                .child(ql_hint),
                         )
                         .child(
                             div()
@@ -953,8 +962,8 @@ pub fn render_active_dialog(
                     .child(
                         div()
                             .relative()
-                            .w(gpui::px(700.0))
-                            .h(gpui::px(180.0))
+                            .w(scaled_px(700.0))
+                            .h(scaled_px(180.0))
                             .rounded(scaled_px(8.0))
                             .overflow_hidden()
                             .bg(pal.input_bg)
@@ -966,13 +975,13 @@ pub fn render_active_dialog(
                                 div()
                                     .id(("tmap", i))
                                     .absolute()
-                                    .left(gpui::px(r.x))
-                                    .top(gpui::px(r.y))
-                                    .w(gpui::px((r.w - 2.0).max(2.0)))
-                                    .h(gpui::px((r.h - 2.0).max(2.0)))
+                                    .left(scaled_px(r.x))
+                                    .top(scaled_px(r.y))
+                                    .w(scaled_px((r.w - 2.0).max(2.0)))
+                                    .h(scaled_px((r.h - 2.0).max(2.0)))
                                     .bg(col.opacity(0.84))
-                                    .rounded(gpui::px(4.0))
-                                    .p(gpui::px(4.0))
+                                    .rounded(scaled_px(4.0))
+                                    .p(scaled_px(4.0))
                                     .overflow_hidden()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -986,7 +995,7 @@ pub fn render_active_dialog(
                                     .when(r.w >= 58.0 && r.h >= 24.0, |b| {
                                         b.child(
                                             div()
-                                                .text_size(gpui::px(11.0))
+                                                .text_size(scaled_px(11.0))
                                                 .text_color(hex(0xFFFFFF))
                                                 .truncate()
                                                 .child(format!("{} ({})", node.name, format_size(node.size))),
