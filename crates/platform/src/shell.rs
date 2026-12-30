@@ -2,25 +2,32 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED, HANDLE, HLOCAL, HWND, LPARAM, LRESULT, LocalFree, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::RestartManager::{
     CCH_RM_MAX_APP_NAME, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
     RmStartSession,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
-    GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SEE_MASK_INVOKEIDLIST,
-    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHBindToParent, SHOpenWithDialog, SHParseDisplayName,
-    ShellExecuteExW, OPENASINFO, OAIF_EXEC,
+    GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, OPENASINFO, OAIF_EXEC,
+    SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHBindToParent,
+    SHOpenWithDialog, SHParseDisplayName, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, PostMessageW, SetForegroundWindow, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL, SW_SHOWNORMAL,
+    CreatePopupMenu, DestroyMenu, PostMessageW, SW_HIDE, SW_SHOWNORMAL, SetForegroundWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
 };
 use windows::core::{Interface, PCSTR, PCWSTR};
 
@@ -446,4 +453,127 @@ pub fn set_default_explorer(enable: bool) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn current_user_sid_string() -> anyhow::Result<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        struct TokenGuard(HANDLE);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+        let _tg = TokenGuard(token);
+
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            anyhow::bail!("无法读取当前用户令牌大小");
+        }
+        let mut buf = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut _),
+            needed,
+            &mut needed,
+        )?;
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_w = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(tu.User.Sid, &mut sid_w)?;
+        struct LocalGuard(HLOCAL);
+        impl Drop for LocalGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = LocalFree(Some(self.0));
+                }
+            }
+        }
+        let _lg = LocalGuard(HLOCAL(sid_w.0 as *mut _));
+        let mut len = 0usize;
+        while *sid_w.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_w.0, len);
+        Ok(String::from_utf16_lossy(slice))
+    }
+}
+
+fn build_grant_acl_cmd_args(dir: &Path, user_sid: &str) -> String {
+    let raw = dir.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('"', "");
+    let sid_clean = user_sid.trim().replace('"', "");
+    // Prefer direct icacls grant when Administrators already holds WRITE_DAC; fallback to single-folder takeown if needed.
+    format!(
+        "/c icacls \"{clean}\" /grant *{sid_clean}:(OI)(CI)F /Q >nul 2>&1 || (takeown /F \"{clean}\" >nul 2>&1 && icacls \"{clean}\" /grant *{sid_clean}:(OI)(CI)F /Q >nul 2>&1)"
+    )
+}
+
+/// Prompts UAC elevation (`runas`) to grant the current user access to `dir`.
+/// Returns `Ok(true)` if granted, `Ok(false)` if the user cancelled UAC.
+pub fn grant_directory_access(dir: &Path) -> anyhow::Result<bool> {
+    let sid = current_user_sid_string()?;
+    let args = build_grant_acl_cmd_args(dir, &sid);
+    let w_verb = wide("runas");
+    let w_file = wide("cmd.exe");
+    let w_args = wide(&args);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(w_verb.as_ptr()),
+        lpFile: PCWSTR(w_file.as_ptr()),
+        lpParameters: PCWSTR(w_args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    if let Err(e) = unsafe { ShellExecuteExW(&mut sei) } {
+        let code = (e.code().0 as u32) & 0xFFFF;
+        if code == ERROR_CANCELLED.0 {
+            return Ok(false);
+        }
+        return Err(e.into());
+    }
+
+    if sei.hProcess.is_invalid() {
+        anyhow::bail!("无法等待管理员授权进程");
+    }
+    struct ProcGuard(HANDLE);
+    impl Drop for ProcGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _pg = ProcGuard(sei.hProcess);
+    let _ = unsafe { WaitForSingleObject(sei.hProcess, 30_000) };
+    let mut exit_code = 1u32;
+    unsafe {
+        let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+    }
+    if exit_code == 0 {
+        Ok(true)
+    } else {
+        anyhow::bail!("权限修改未成功（退出码 {exit_code}），可能受系统核心保护")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_current_sid_and_builds_icacls_cmd() {
+        let sid = current_user_sid_string().expect("current user SID");
+        assert!(sid.starts_with("S-1-"));
+        let cmd = build_grant_acl_cmd_args(Path::new(r"\\?\C:\PerfLogs"), &sid);
+        assert!(cmd.contains("icacls \"C:\\PerfLogs\""));
+        assert!(cmd.contains(&format!("*{sid}:(OI)(CI)F")));
+        assert!(cmd.contains("takeown /F \"C:\\PerfLogs\""));
+    }
 }

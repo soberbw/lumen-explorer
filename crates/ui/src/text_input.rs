@@ -94,6 +94,10 @@ impl TextField {
         self.focus_handle.focus(window, cx);
     }
 
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
     fn cursor_offset(&self) -> usize {
         if self.selection_reversed {
             self.selected_range.start
@@ -279,6 +283,7 @@ impl TextField {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         self.focus_handle.focus(window, cx);
         self.is_selecting = true;
         let idx = self.index_for_mouse(event.position);

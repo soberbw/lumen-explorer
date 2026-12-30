@@ -184,17 +184,19 @@ pub fn categorize_extension(ext: &str, is_dir: bool) -> FileCategory {
         "pdf" | "doc" | "docx" | "docm" | "xls" | "xlsx" | "xlsm" | "ppt" | "pptx" | "pptm"
         | "odt" | "ods" | "odp" | "txt" | "md" | "markdown" | "rtf" | "csv" | "tsv" | "epub"
         | "wps" | "et" | "dps" => FileCategory::Document,
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs"
-        | "go" | "java" | "kt" | "swift" | "rb" | "php" | "sh" | "ps1" | "bat" | "cmd"
-        | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "css" | "scss" | "sql" | "lua"
-        | "ini" | "conf" | "log" => FileCategory::Code,
-        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "tgz" | "iso" | "cab" => {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" | "py" | "c"
+        | "cc" | "cpp" | "h" | "hpp" | "cs" | "go" | "java" | "kt" | "swift" | "rb" | "php"
+        | "sh" | "ps1" | "bat" | "cmd" | "json" | "jsonc" | "toml" | "yaml" | "yml" | "xml"
+        | "html" | "htm" | "xhtml" | "css" | "scss" | "less" | "sql" | "lua" | "ini" | "conf"
+        | "cfg" | "env" | "log" | "lock" => FileCategory::Code,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "tgz" | "iso" | "cab"
+        | "pak" | "asar" => {
             FileCategory::Archive
         }
-        "exe" | "msi" | "msix" | "appx" | "dll" | "sys" | "lnk" | "com" => {
+        "exe" | "msi" | "msix" | "appx" | "dll" | "sys" | "lnk" | "url" | "com" => {
             FileCategory::Executable
         }
-        "ttf" | "otf" | "woff" | "woff2" | "ttc" => FileCategory::Font,
+        "ttf" | "otf" | "woff" | "woff2" | "ttc" | "eot" => FileCategory::Font,
         _ => FileCategory::Other,
     }
 }

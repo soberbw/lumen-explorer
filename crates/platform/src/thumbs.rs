@@ -492,6 +492,30 @@ fn rgba_thumb_to_bgra(thumb: ThumbnailRgba) -> PreviewBitmap {
     }
 }
 
+fn is_blank_white_shell_icon(thumb: &ThumbnailRgba) -> bool {
+    let mut opaque = 0usize;
+    let mut near_white_neutral = 0usize;
+    let mut colorful_or_dark = 0usize;
+    for px in thumb.rgba.chunks_exact(4) {
+        if px[3] < 40 {
+            continue;
+        }
+        opaque += 1;
+        let max_c = px[0].max(px[1]).max(px[2]);
+        let min_c = px[0].min(px[1]).min(px[2]);
+        if max_c >= 210 && (max_c - min_c) <= 20 {
+            near_white_neutral += 1;
+        } else if (max_c - min_c) > 28 || max_c < 170 {
+            colorful_or_dark += 1;
+        }
+    }
+    if opaque == 0 {
+        return true;
+    }
+    // Windows default blank dog-ear page icon is ~85%+ pale white/light-gray with almost no accent/dark art
+    (near_white_neutral * 100 / opaque) >= 72 && (colorful_or_dark * 100 / opaque) < 12
+}
+
 /// Decodes image thumbnail directly into BGRA (WIC SIMD / native SVG / native PSD with zero
 /// double pixel-swap) or converts Windows Shell thumbnail / icon once for direct GPUI upload.
 pub fn load_thumbnail_bgra(path: &Path, target_px: u32) -> Option<PreviewBitmap> {
@@ -503,10 +527,13 @@ pub fn load_thumbnail_bgra(path: &Path, target_px: u32) -> Option<PreviewBitmap>
 
     if matches!(
         ext.as_str(),
-        "lnk" | "exe" | "url" | "msi" | "ico" | "bat" | "cmd" | "ps1" | "reg" | "dll"
+        "lnk" | "exe" | "url" | "msi" | "ico" | "dll" | "bat" | "cmd" | "ps1" | "reg"
     ) {
         let thumb = extract_shell_icon(path, target_px as i32)
             .or_else(|| extract_shell_thumbnail(path, target_px as i32, false))?;
+        if is_blank_white_shell_icon(&thumb) {
+            return None;
+        }
         return Some(rgba_thumb_to_bgra(thumb));
     }
 
@@ -570,6 +597,9 @@ pub fn load_thumbnail_bgra(path: &Path, target_px: u32) -> Option<PreviewBitmap>
     if let Some(shell_thumb) = extract_shell_thumbnail(path, target_px as i32, true)
         .or_else(|| extract_shell_thumbnail(path, target_px as i32, false))
     {
+        if is_blank_white_shell_icon(&shell_thumb) {
+            return None;
+        }
         return Some(rgba_thumb_to_bgra(shell_thumb));
     }
 
@@ -719,17 +749,24 @@ pub fn read_media_metadata_safe(path: &Path, is_cloud: bool) -> Option<MediaMeta
         };
 
         let dur_100ns = prop_u64(&store, &pkey_duration).unwrap_or(0);
+        let raw_ms = dur_100ns / 10_000;
+        let mut duration_ms = if raw_ms >= 365 * 86_400_000 { 0 } else { raw_ms };
+        if duration_ms == 0 && !is_cloud {
+            if let Some(ms) = crate::media_player::probe_mp4_fragment_duration_ms(path) {
+                duration_ms = ms;
+            }
+        }
         let vw = prop_u64(&store, &pkey_vw).unwrap_or(0) as u32;
         let vh = prop_u64(&store, &pkey_vh).unwrap_or(0) as u32;
         let fps_milli = prop_u64(&store, &pkey_fps).unwrap_or(0) as u32;
 
-        if dur_100ns == 0 && vw == 0 && vh == 0 {
+        if duration_ms == 0 && vw == 0 && vh == 0 {
             return None;
         }
         Some(MediaMeta {
             width: vw,
             height: vh,
-            duration_ms: dur_100ns / 10_000,
+            duration_ms,
             fps_milli,
         })
     }

@@ -33,9 +33,9 @@ use lumen_platform::recycle::{
     move_to_recycle_bin, restore_bin_item, restore_fast_recycled,
 };
 use lumen_platform::shell::{
-    apply_window_theme_and_backdrop, find_locking_processes, is_registered_as_default_explorer,
-    open_terminal_in, open_with_default_app, open_with_dialog, set_default_explorer,
-    show_native_context_menu, system_prefers_dark_mode,
+    apply_window_theme_and_backdrop, find_locking_processes, grant_directory_access,
+    is_registered_as_default_explorer, open_terminal_in, open_with_default_app, open_with_dialog,
+    set_default_explorer, show_native_context_menu, system_prefers_dark_mode,
 };
 use lumen_platform::thumbs::{
     extract_shell_icon, load_cloud_cached_thumbnail, load_cloud_thumbnail, load_preview_image,
@@ -62,8 +62,8 @@ use crate::commands::CommandId;
 use crate::dialog_views::render_active_dialog;
 use crate::dialogs::{DialogInputs, DialogKind, compute_treemap_rects, recompute_batch_rename};
 use crate::preview::{
-    PreviewContent, PreviewExtraHooks, PreviewImageHooks, PreviewMediaHooks, PreviewMediaState,
-    PreviewState, load_preview_sync, render_preview_body,
+    MediaScrubSource, PreviewContent, PreviewExtraHooks, PreviewImageHooks, PreviewMediaHooks,
+    PreviewMediaState, PreviewState, load_preview_sync, render_preview_body,
 };
 use crate::settings::AppSettings;
 use crate::state::{
@@ -144,6 +144,7 @@ pub struct LumenWindow {
     marquee: Option<MarqueeState>,
     splitter: Option<ActiveSplitter>,
     preview_pan_drag: Option<(gpui::Point<gpui::Pixels>, (f32, f32))>,
+    media_scrubbing: Option<MediaScrubSource>,
     active_media: Option<Arc<NativeMediaPlayer>>,
     active_media_path: Option<PathBuf>,
     active_media_gen: u64,
@@ -156,6 +157,7 @@ pub struct LumenWindow {
     spring_gen: u64,
     ui_refresh_pending: bool,
     dialog_jump_dirty: AtomicBool,
+    ppt_media_cache: Vec<((PathBuf, String), crate::preview::MdImageAsset)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -246,11 +248,11 @@ impl gpui::Render for DragBadge {
                 .object_fit(ObjectFit::Contain)
                 .into_any_element()
         } else {
-            div()
-                .text_size(scaled_px(18.0))
-                .text_color(self.pal.category_color(self.category))
-                .child(self.pal.category_glyph(self.category))
-                .into_any_element()
+            let ext = lumen_core::entry::split_extension(
+                &self.label,
+                self.category == FileCategory::Folder,
+            );
+            lumen_ui::entry_type_icon(&self.label, ext, self.category, 22.0, &self.pal)
         };
 
         div()
@@ -461,12 +463,13 @@ impl LumenWindow {
                 });
             });
             let ent2 = win_entity.clone();
-            tf.set_on_submit(move |val, _w, cx| {
+            tf.set_on_submit(move |val, window, cx| {
                 let q = val.trim().to_owned();
                 ent2.update(cx, |this, cx| {
                     if !q.is_empty() {
                         this.run_global_search(&q, cx);
                     }
+                    this.focus_handle.focus(window, cx);
                 });
             });
             let ent3 = win_entity.clone();
@@ -628,6 +631,7 @@ impl LumenWindow {
             marquee: None,
             splitter: None,
             preview_pan_drag: None,
+            media_scrubbing: None,
             active_media: None,
             active_media_path: None,
             active_media_gen: 0,
@@ -640,6 +644,7 @@ impl LumenWindow {
             spring_gen: 0,
             ui_refresh_pending: false,
             dialog_jump_dirty: AtomicBool::new(true),
+            ppt_media_cache: Vec::new(),
         };
 
         win.services.settings.preview_open = true;
@@ -655,6 +660,13 @@ impl LumenWindow {
         win.focus_handle.focus(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                if !this.address_editing
+                    && this.inline_rename_target.is_none()
+                    && this.dialog.is_none()
+                    && window.focused(cx).is_none()
+                {
+                    this.focus_handle.focus(window, cx);
+                }
                 this.soft_refresh_active_tab(cx);
             }
         })
@@ -1850,15 +1862,25 @@ impl LumenWindow {
 
     pub fn toggle_media_play(&mut self, cx: &mut Context<Self>) {
         if let Some(ref player) = self.active_media {
-            player.toggle();
-            self.preview.media.playing = !self.preview.media.playing;
+            let next_play = !self.preview.media.playing;
+            if next_play {
+                player.play();
+            } else {
+                player.pause();
+            }
+            self.preview.media.playing = next_play;
+            self.preview.media.ended = false;
             self.ensure_media_poll(cx);
             cx.notify();
         }
     }
 
     pub fn seek_media_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
-        let total = self.preview.media.duration_ms;
+        let fallback_dur = match &self.preview.content {
+            PreviewContent::MediaThumb { duration_ms, .. } => *duration_ms,
+            _ => 0,
+        };
+        let total = self.preview.media.duration_ms.max(fallback_dur);
         if let Some(ref player) = self.active_media {
             if total > 0 {
                 let target_ms = ((total as f32) * ratio.clamp(0.0, 1.0)).round() as u64;
@@ -1971,9 +1993,27 @@ impl LumenWindow {
         let entry_path = entry.path.clone();
         let entry_mtime = entry.modified_ms;
         let is_img = entry.category == FileCategory::Image && pdf_page == 0 && archive_source.is_none();
+        let is_heavy = !is_img
+            && !matches!(self.dialog, Some(DialogKind::QuickLook))
+            && archive_source.is_none()
+            && (matches!(
+                entry.category,
+                FileCategory::Archive | FileCategory::Audio | FileCategory::Video
+            ) || matches!(
+                entry.ext.to_ascii_lowercase().as_str(),
+                "pdf" | "html" | "htm" | "xhtml" | "pptx" | "pptm" | "ppsx" | "potx"
+            ));
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
+            if is_heavy {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
             let content = cx
                 .background_executor()
                 .spawn(async move {
@@ -2100,14 +2140,20 @@ impl LumenWindow {
     }
 
     pub fn step_quick_look(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.active_pane().visible_entries.len();
+        if self.active_pane().view_mode == ViewMode::Columns
+            && matches!(self.active_pane().location, Location::Path(_))
+        {
+            self.step_column_cursor(delta, false, cx);
+            return;
+        }
+        let len = self.active_pane().list_len();
         if len == 0 {
             return;
         }
         let cur = self.active_pane().cursor_idx.unwrap_or(0) as isize;
         let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
         self.active_pane_mut().select_single(next);
-        let entry = self.active_pane().visible_entries.get(next).cloned();
+        let entry = self.active_pane().list_entry(next).cloned();
         self.trigger_preview_load(entry, 0, cx);
     }
 
@@ -2115,6 +2161,56 @@ impl LumenWindow {
         let next = (self.preview.pdf_page as isize + delta).max(0) as u32;
         let target = self.preview.target.clone();
         self.trigger_preview_load(target, next, cx);
+    }
+
+    pub fn load_and_select_archive_image(
+        &mut self,
+        archive_path: PathBuf,
+        inner_path: String,
+        size: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let PreviewContent::Archive { images, .. } = &self.preview.content {
+            if let Some(pos) = images.iter().position(|im| im.full_path == inner_path) {
+                self.preview.archive_img_idx = pos;
+                self.preview.img_zoom = 1.0;
+                self.preview.img_pan = (0.0, 0.0);
+                let needs_upgrade = !images[pos].hi_res && images[pos].width.max(images[pos].height) > 160;
+                cx.notify();
+                if !needs_upgrade {
+                    return;
+                }
+            }
+        }
+        let req_gen = self.preview.generation;
+        cx.spawn(async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::preview::load_single_archive_image(&archive_path, &inner_path, size)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.preview.generation != req_gen {
+                    return;
+                }
+                if let Some(item) = loaded {
+                    if let PreviewContent::Archive { images, .. } = &mut this.preview.content {
+                        if let Some(pos) = images.iter().position(|im| im.full_path == item.full_path) {
+                            images[pos] = item;
+                            this.preview.archive_img_idx = pos;
+                        } else {
+                            images.push(item);
+                            this.preview.archive_img_idx = images.len() - 1;
+                        }
+                        this.preview.img_zoom = 1.0;
+                        this.preview.img_pan = (0.0, 0.0);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn select_ppt_slide(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -2142,14 +2238,39 @@ impl LumenWindow {
             }
             _ => return,
         };
-        cx.notify();
 
         let Some(path) = target_path else {
+            cx.notify();
             return;
         };
         if image_paths.is_empty() {
+            cx.notify();
             return;
         }
+
+        let mut cached_assets = Vec::new();
+        let mut missing_paths = Vec::new();
+        for imp in &image_paths {
+            if let Some((_, asset)) = self
+                .ppt_media_cache
+                .iter()
+                .find(|((p, k), _)| p == &path && k == imp)
+            {
+                cached_assets.push(asset.clone());
+            } else {
+                missing_paths.push(imp.clone());
+            }
+        }
+        if missing_paths.is_empty() {
+            crate::preview::sort_pptx_slide_assets(&mut cached_assets);
+            if let PreviewContent::Presentation { active_images, .. } = &mut self.preview.content {
+                *active_images = cached_assets;
+            }
+            cx.notify();
+            return;
+        }
+        cx.notify();
+
         let req_gen = self.preview.generation;
         let archive_source = match &self.active_pane().location {
             Location::Archive { archive_path, .. } => path
@@ -2159,13 +2280,13 @@ impl LumenWindow {
             _ => None,
         };
         cx.spawn(async move |weak, cx| {
-            let assets = cx
+            let loaded_pairs = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::preview::load_pptx_slide_assets(
+                    crate::preview::load_pptx_slide_assets_named(
                         &path,
                         archive_source.as_ref(),
-                        &image_paths,
+                        &missing_paths,
                         1400,
                     )
                 })
@@ -2174,6 +2295,19 @@ impl LumenWindow {
                 if this.preview.generation != req_gen {
                     return;
                 }
+                let Some(cur_path) = this.preview.target.as_ref().map(|e| e.path.clone()) else {
+                    return;
+                };
+                for (k, asset) in loaded_pairs {
+                    if !this.ppt_media_cache.iter().any(|((p, nm), _)| p == &cur_path && nm == &k) {
+                        if this.ppt_media_cache.len() >= 24 {
+                            this.ppt_media_cache.remove(0);
+                        }
+                        this.ppt_media_cache.push(((cur_path.clone(), k), asset.clone()));
+                    }
+                    cached_assets.push(asset);
+                }
+                crate::preview::sort_pptx_slide_assets(&mut cached_assets);
                 if let PreviewContent::Presentation {
                     active_slide,
                     active_images,
@@ -2181,7 +2315,7 @@ impl LumenWindow {
                 } = &mut this.preview.content
                 {
                     if *active_slide == next_idx {
-                        *active_images = assets;
+                        *active_images = cached_assets;
                         cx.notify();
                     }
                 }
@@ -2288,9 +2422,15 @@ impl LumenWindow {
             Rgba(lumen_platform::thumbs::ThumbnailRgba),
         }
 
+        if entry.is_dir()
+            || self.services.thumbs.get(&entry.path).is_some()
+            || self.services.thumbs.pending.contains(&entry.path)
+        {
+            return;
+        }
         let is_cloud = entry.is_cloud_placeholder();
         let is_media = matches!(entry.category, FileCategory::Image | FileCategory::Video);
-        if entry.is_dir() || (is_cloud && !is_media) {
+        if is_cloud && !is_media {
             return;
         }
         let archive_rel: Option<(PathBuf, String, String)> = {
@@ -2317,11 +2457,6 @@ impl LumenWindow {
             found
         };
         if archive_rel.is_some() && entry.category != FileCategory::Image {
-            return;
-        }
-        if self.services.thumbs.get(&entry.path).is_some()
-            || self.services.thumbs.pending.contains(&entry.path)
-        {
             return;
         }
         let max_pending = if is_cloud { 24 } else { 48 };
@@ -2962,6 +3097,116 @@ impl LumenWindow {
             self.trigger_preview_load(Some(entry), 0, cx);
             cx.notify();
         }
+    }
+
+    fn reload_column_at(&mut self, tab_id: u64, side: PaneSide, col_idx: usize, cx: &mut Context<Self>) {
+        let Some(t_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let show_hidden = self.services.settings.show_hidden;
+        let show_system = self.services.settings.show_system;
+        let (col_dir, sort_spec, child_gen) = {
+            let p = match side {
+                PaneSide::Right => match self.tabs[t_idx].right.as_mut() {
+                    Some(r) => r,
+                    None => return,
+                },
+                PaneSide::Left => &mut self.tabs[t_idx].left,
+            };
+            let Some(col) = p.columns.get_mut(col_idx) else {
+                return;
+            };
+            col.loading = true;
+            col.error = None;
+            col.generation = col.generation.wrapping_add(1);
+            (col.dir.clone(), p.sort, col.generation)
+        };
+        cx.notify();
+
+        let dir_sizes_snap = self.services.dir_sizes.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut all = Vec::new();
+                    let list_res = list_dir_batched(
+                        &col_dir,
+                        4096,
+                        &|| false,
+                        &mut |mut chunk| {
+                            for e in &mut chunk {
+                                if !show_hidden && e.is_hidden() {
+                                    continue;
+                                }
+                                if !show_system && e.is_system() {
+                                    continue;
+                                }
+                                if e.is_dir() {
+                                    if let Some(&sz) = dir_sizes_snap.get(&e.path) {
+                                        e.computed_dir_size = Some(sz);
+                                    }
+                                }
+                                all.push(e.clone());
+                            }
+                        },
+                    );
+                    lumen_core::sort::sort_entries(&mut all, sort_spec);
+                    (list_res.err().map(|e| e.to_string()), all)
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                let Some(ti) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                let p = match side {
+                    PaneSide::Right => match this.tabs[ti].right.as_mut() {
+                        Some(r) => r,
+                        None => return,
+                    },
+                    PaneSide::Left => &mut this.tabs[ti].left,
+                };
+                if let Some(col) = p.columns.get_mut(col_idx) {
+                    if col.generation == child_gen {
+                        col.loading = false;
+                        col.error = res.0;
+                        col.entries = Arc::new(res.1);
+                        this.mark_dialog_jump_dirty();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn request_folder_permission(
+        &mut self,
+        side: PaneSide,
+        col_idx: Option<usize>,
+        target_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.active_tab_ref().id;
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { grant_directory_access(&target_dir) })
+                .await;
+            let _ = weak.update(cx, |this, cx| match res {
+                Ok(true) => {
+                    this.push_toast("已获取目录访问权限", cx);
+                    if let Some(ci) = col_idx {
+                        this.reload_column_at(tab_id, side, ci, cx);
+                    } else if let Some(ti) = this.tabs.iter().position(|t| t.id == tab_id) {
+                        this.reload_pane(ti, side, cx);
+                    }
+                }
+                Ok(false) => this.push_toast("已取消管理员授权", cx),
+                Err(e) => this.push_error(format!("获取权限失败：{e}"), cx),
+            });
+        })
+        .detach();
     }
 
     fn step_column_cursor(&mut self, delta: isize, shift: bool, cx: &mut Context<Self>) {
@@ -3917,20 +4162,34 @@ impl LumenWindow {
                 if matches!(self.dialog, Some(DialogKind::QuickLook)) {
                     self.dialog = None;
                     self.stop_active_media(cx);
+                    self.focus_handle.focus(window, cx);
                     cx.notify();
-                } else if let Some(focused) = self.active_pane().focused_entry().cloned() {
-                    self.dialog = Some(DialogKind::QuickLook);
-                    let already_loaded = self.preview.target.as_ref().map(|t| &t.path)
-                        == Some(&focused.path)
-                        && !matches!(
-                            self.preview.content,
-                            PreviewContent::Empty | PreviewContent::Loading(_) | PreviewContent::Error(_)
-                        );
-                    if already_loaded {
-                        self.sync_active_media_for_target(Some(&focused), cx);
-                        cx.notify();
-                    } else {
-                        self.update_preview_for_selection(cx);
+                } else {
+                    if self.active_pane().focused_entry().is_none()
+                        && self.active_pane().view_mode == ViewMode::Gallery
+                        && !self.active_pane().visible_entries.is_empty()
+                    {
+                        self.active_pane_mut().select_single(0);
+                    }
+                    let target = self
+                        .active_pane()
+                        .focused_entry()
+                        .cloned()
+                        .or_else(|| self.preview.target.clone());
+                    if let Some(focused) = target {
+                        self.dialog = Some(DialogKind::QuickLook);
+                        let already_loaded = self.preview.target.as_ref().map(|t| &t.path)
+                            == Some(&focused.path)
+                            && !matches!(
+                                self.preview.content,
+                                PreviewContent::Empty | PreviewContent::Loading(_) | PreviewContent::Error(_)
+                            );
+                        if already_loaded {
+                            self.sync_active_media_for_target(Some(&focused), cx);
+                            cx.notify();
+                        } else {
+                            self.trigger_preview_load(Some(focused), 0, cx);
+                        }
                     }
                 }
             }
@@ -4274,12 +4533,17 @@ impl LumenWindow {
                 cx.notify();
             }
             CommandId::DeleteToBin => {
-                let paths: Vec<PathBuf> = self
-                    .active_pane()
-                    .selected_entries()
-                    .into_iter()
-                    .map(|e| e.path)
-                    .collect();
+                if matches!(self.active_pane().location, Location::Archive { .. }) {
+                    self.push_toast("压缩包内暂不支持直接删除文件", cx);
+                    return;
+                }
+                let mut entries = self.active_pane().selected_entries();
+                if entries.is_empty() {
+                    if let Some(focused) = self.active_pane().focused_entry().cloned() {
+                        entries.push(focused);
+                    }
+                }
+                let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
                 if paths.is_empty() {
                     return;
                 }
@@ -4290,7 +4554,16 @@ impl LumenWindow {
                 self.recycle_paths(paths, cx);
             }
             CommandId::DeletePermanent => {
-                let entries = self.active_pane().selected_entries();
+                if matches!(self.active_pane().location, Location::Archive { .. }) {
+                    self.push_toast("压缩包内暂不支持直接删除文件", cx);
+                    return;
+                }
+                let mut entries = self.active_pane().selected_entries();
+                if entries.is_empty() {
+                    if let Some(focused) = self.active_pane().focused_entry().cloned() {
+                        entries.push(focused);
+                    }
+                }
                 if entries.is_empty() {
                     return;
                 }
@@ -4501,16 +4774,20 @@ impl LumenWindow {
         if key == "escape" {
             if self.context_menu.is_some() {
                 self.context_menu = None;
+                self.focus_handle.focus(window, cx);
                 cx.notify();
                 return;
             }
             if self.tools_menu_open {
                 self.tools_menu_open = false;
+                self.focus_handle.focus(window, cx);
                 cx.notify();
                 return;
             }
             if self.dialog.is_some() {
                 self.dialog = None;
+                self.stop_active_media(cx);
+                self.focus_handle.focus(window, cx);
                 cx.notify();
                 return;
             }
@@ -4521,6 +4798,7 @@ impl LumenWindow {
                 "space" => {
                     self.dialog = None;
                     self.stop_active_media(cx);
+                    self.focus_handle.focus(window, cx);
                     cx.notify();
                     return;
                 }
@@ -5070,15 +5348,18 @@ impl LumenWindow {
                     .child(
                         div()
                             .id("win-close")
+                            .group("win-close-grp")
                             .w(scaled_px(44.0))
                             .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(pal.text_muted)
-                            .hover(|s| s.bg(pal.danger).text_color(pal.on_accent))
+                            .hover(|s| s.bg(pal.danger))
                             .window_control_area(WindowControlArea::Close)
-                            .child(gpui::svg().data(UiIcon::Close.svg_bytes()).size(scaled_px(11.5))),
+                            .child(
+                                ui_icon(UiIcon::Close, 11.5, pal.text_muted)
+                                    .group_hover("win-close-grp", |s| s.text_color(pal.on_accent)),
+                            ),
                     ),
             )
             .into_any_element()
@@ -5116,14 +5397,18 @@ impl LumenWindow {
 
     pub fn preview_media_hooks(&self, cx: &Context<Self>) -> PreviewMediaHooks {
         let ent1 = cx.entity().clone();
-        let ent2 = cx.entity().clone();
         let ent3 = cx.entity().clone();
+        let ent4 = cx.entity().clone();
         PreviewMediaHooks {
             on_toggle_play: std::rc::Rc::new(move |_w, cx| {
                 ent1.update(cx, |this, cx| this.toggle_media_play(cx));
             }),
-            on_seek_ratio: std::rc::Rc::new(move |ratio, _w, cx| {
-                ent2.update(cx, |this, cx| this.seek_media_ratio(ratio, cx));
+            on_scrub_start: std::rc::Rc::new(move |src, ratio, window, cx| {
+                ent4.update(cx, |this, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.media_scrubbing = Some(src);
+                    this.seek_media_ratio(ratio, cx);
+                });
             }),
             on_toggle_mute: std::rc::Rc::new(move |_w, cx| {
                 ent3.update(cx, |this, cx| this.toggle_media_mute(cx));
@@ -5134,6 +5419,8 @@ impl LumenWindow {
     pub fn preview_extra_hooks(&self, cx: &Context<Self>) -> PreviewExtraHooks {
         let ent1 = cx.entity().clone();
         let ent2 = cx.entity().clone();
+        let ent2_load = cx.entity().clone();
+        let ent2_dir = cx.entity().clone();
         let ent3 = cx.entity().clone();
         let ent4 = cx.entity().clone();
         let ent5 = cx.entity().clone();
@@ -5151,7 +5438,42 @@ impl LumenWindow {
                     this.preview.archive_img_idx = idx;
                     this.preview.img_zoom = 1.0;
                     this.preview.img_pan = (0.0, 0.0);
+                    let upgrade = match (&this.preview.target, &this.preview.content) {
+                        (Some(t), PreviewContent::Archive { images, .. }) => images
+                            .get(idx)
+                            .filter(|im| !im.hi_res && im.width.max(im.height) > 160)
+                            .map(|im| (t.path.clone(), im.full_path.clone(), im.size)),
+                        _ => None,
+                    };
                     cx.notify();
+                    if let Some((arch_p, inner_p, sz)) = upgrade {
+                        this.load_and_select_archive_image(arch_p, inner_p, sz, cx);
+                    }
+                });
+            })),
+            on_load_archive_img: Some(std::rc::Rc::new(move |arch_p, inner_p, size, _w, cx| {
+                let arch = arch_p.to_path_buf();
+                let inner = inner_p.to_owned();
+                ent2_load.update(cx, |this, cx| {
+                    this.load_and_select_archive_image(arch, inner, size, cx);
+                });
+            })),
+            on_open_archive_dir: Some(std::rc::Rc::new(move |arch_p, inner_dir, _w, cx| {
+                let ap = arch_p.to_path_buf();
+                let dir = inner_dir.to_owned();
+                ent2_dir.update(cx, |this, cx| {
+                    if matches!(this.dialog, Some(crate::dialogs::DialogKind::QuickLook)) {
+                        this.dialog = None;
+                        this.stop_active_media(cx);
+                    }
+                    this.navigate_active(
+                        Location::Archive {
+                            archive_path: ap,
+                            inner_dir: dir,
+                        },
+                        true,
+                        cx,
+                    );
                 });
             })),
             on_select_ppt_slide: Some(std::rc::Rc::new(move |idx, _w, cx| {
@@ -5233,11 +5555,17 @@ impl LumenWindow {
             on_zoom: std::rc::Rc::new(move |lines, pos, _w, cx| {
                 ent1.update(cx, |this, cx| this.zoom_preview_at(lines, pos, cx));
             }),
-            on_pan_start: std::rc::Rc::new(move |pos, click_count, _w, cx| {
-                ent2.update(cx, |this, cx| this.start_preview_pan(pos, click_count, cx));
+            on_pan_start: std::rc::Rc::new(move |pos, click_count, window, cx| {
+                ent2.update(cx, |this, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.start_preview_pan(pos, click_count, cx);
+                });
             }),
-            on_reset: std::rc::Rc::new(move |_w, cx| {
-                ent3.update(cx, |this, cx| this.reset_preview_zoom(cx));
+            on_reset: std::rc::Rc::new(move |window, cx| {
+                ent3.update(cx, |this, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.reset_preview_zoom(cx);
+                });
             }),
         }
     }
@@ -5285,12 +5613,19 @@ impl LumenWindow {
         pos: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(
+        let can_zoom_preview = matches!(
             self.preview.content,
             PreviewContent::Image { .. }
                 | PreviewContent::Pdf { .. }
                 | PreviewContent::Archive { .. }
-        ) {
+        ) || matches!(
+            &self.preview.content,
+            PreviewContent::Markdown {
+                rendered_page: Some(_),
+                ..
+            } if !self.preview.md_show_source
+        );
+        if !can_zoom_preview {
             return;
         }
         let old_zoom = self.preview.img_zoom.clamp(1.0, 12.0);
@@ -6207,19 +6542,39 @@ impl LumenWindow {
         let body_el = if loc == Location::Home {
             self.render_home_content(pal, cx)
         } else if let Some(msg) = err {
+            let is_perm = msg.contains("权限不足");
+            let grant_dir = if is_perm { loc.as_path().cloned() } else { None };
+            let sid_btn = if side == PaneSide::Left { 0usize } else { 1 };
+            let retry_btn = action_button(("retry-loc", sid_btn), "重试", ButtonTone::Secondary, false, pal)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.active_tab_mut().active_side = side;
+                    let idx = this.active_tab;
+                    this.reload_pane(idx, side, cx);
+                }));
+            let actions_el = if let Some(gdir) = grant_dir {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(scaled_px(8.0))
+                    .child(
+                        action_button(("grant-loc", sid_btn), "获取权限", ButtonTone::Primary, false, pal)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.focus_handle.focus(window, cx);
+                                this.active_tab_mut().active_side = side;
+                                this.request_folder_permission(side, None, gdir.clone(), cx);
+                            })),
+                    )
+                    .child(retry_btn)
+                    .into_any_element()
+            } else {
+                retry_btn.into_any_element()
+            };
             empty_state(
                 "⚠",
-                "无法打开此位置",
+                if is_perm { "权限不足" } else { "无法打开此位置" },
                 msg,
-                Some(
-                    action_button("retry-loc", "重试", ButtonTone::Secondary, false, pal)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_tab_mut().active_side = side;
-                            let idx = this.active_tab;
-                            this.reload_pane(idx, side, cx);
-                        }))
-                        .into_any_element(),
-                ),
+                Some(actions_el),
                 pal,
             )
             .into_any_element()
@@ -7298,9 +7653,10 @@ impl LumenWindow {
                                             .cursor_pointer()
                                             .hover(|s| s.bg(pal_copy.wash_strong).text_color(pal_copy.text))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 ent_exp.update(cx, |this, cx| {
+                                                    this.focus_handle.focus(window, cx);
                                                     this.toggle_detail_dir_expand(side, e_exp_p.clone(), cx);
                                                 });
                                             })
@@ -7330,11 +7686,13 @@ impl LumenWindow {
                                                     .object_fit(ObjectFit::Contain)
                                                     .into_any_element()
                                             } else {
-                                                div()
-                                                    .text_size(scaled_px(14.0))
-                                                    .text_color(pal_copy.category_color(e.category))
-                                                    .child(pal_copy.category_glyph(e.category))
-                                                    .into_any_element()
+                                                lumen_ui::entry_type_icon(
+                                                    &e.name,
+                                                    &e.ext,
+                                                    e.category,
+                                                    17.0,
+                                                    &pal_copy,
+                                                )
                                             }),
                                     )
                                     .child(if is_renaming {
@@ -7697,11 +8055,13 @@ impl LumenWindow {
                                                     .object_fit(ObjectFit::Contain)
                                                     .into_any_element()
                                             } else {
-                                                div()
-                                                    .text_size(scaled_px(36.0))
-                                                    .text_color(pal_copy.category_color(e.category))
-                                                    .child(pal_copy.category_glyph(e.category))
-                                                    .into_any_element()
+                                                lumen_ui::entry_type_icon(
+                                                    &e.name,
+                                                    &e.ext,
+                                                    e.category,
+                                                    44.0,
+                                                    &pal_copy,
+                                                )
                                             }),
                                     )
                                     .child(
@@ -7819,17 +8179,22 @@ impl LumenWindow {
             .unwrap_or_default();
 
         let hero_header = focus_entry.as_ref().map(|e| {
+            let is_shortcut = matches!(e.ext.to_ascii_lowercase().as_str(), "lnk" | "url");
             let mut meta_parts = Vec::new();
-            meta_parts.push(e.category.label_zh().to_owned());
+            meta_parts.push(if is_shortcut {
+                "快捷方式".to_owned()
+            } else {
+                e.category.label_zh().to_owned()
+            });
             if let Some(m) = e.media {
                 if m.width > 0 && m.height > 0 {
                     meta_parts.push(format!("{}×{}", m.width, m.height));
                 }
-                if m.duration_ms > 0 {
+                if m.duration_ms > 0 && m.duration_ms < 365 * 86_400_000 {
                     meta_parts.push(format_duration_ms(m.duration_ms));
                 }
             }
-            if !e.is_dir() {
+            if !e.is_dir() && !is_shortcut {
                 meta_parts.push(format_size(e.size));
             }
             meta_parts.push(format_timestamp_ms(e.modified_ms));
@@ -7850,12 +8215,13 @@ impl LumenWindow {
                         .flex()
                         .items_center()
                         .gap(scaled_px(8.0))
-                        .child(
-                            div()
-                                .text_size(scaled_px(15.0))
-                                .text_color(pal.category_color(e.category))
-                                .child(pal.category_glyph(e.category)),
-                        )
+                        .child(lumen_ui::entry_type_icon(
+                            &e.name,
+                            &e.ext,
+                            e.category,
+                            17.0,
+                            pal,
+                        ))
                         .child(
                             div()
                                 .min_w_0()
@@ -7988,9 +8354,13 @@ impl LumenWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(scaled_px(44.0))
-                        .text_color(pal.category_color(e.category))
-                        .child(pal.category_glyph(e.category))
+                        .child(lumen_ui::entry_type_icon(
+                            &e.name,
+                            &e.ext,
+                            e.category,
+                            56.0,
+                            pal,
+                        ))
                         .into_any_element()
                 })
                 .into_any_element()
@@ -8158,11 +8528,13 @@ impl LumenWindow {
                                             .object_fit(ObjectFit::Contain)
                                             .into_any_element()
                                     } else {
-                                        div()
-                                            .text_size(scaled_px(22.0))
-                                            .text_color(pal.category_color(e.category))
-                                            .child(pal.category_glyph(e.category))
-                                            .into_any_element()
+                                        lumen_ui::entry_type_icon(
+                                            &e.name,
+                                            &e.ext,
+                                            e.category,
+                                            30.0,
+                                            pal,
+                                        )
                                     }),
                             )
                             .child(
@@ -8230,12 +8602,53 @@ impl LumenWindow {
                         .child("加载中…")
                         .into_any_element()
                 } else if let Some(ref err) = col.error {
+                    let is_perm = err.contains("权限不足");
+                    let grant_dir = col.dir.clone();
+                    let retry_dir = col.dir.clone();
+                    let active_tab_id = self.active_tab_ref().id;
                     div()
                         .flex_1()
-                        .p(scaled_px(12.0))
-                        .text_size(scaled_px(12.0))
-                        .text_color(pal.danger)
-                        .child(err.clone())
+                        .p(scaled_px(16.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(scaled_px(10.0))
+                        .child(
+                            div()
+                                .text_center()
+                                .text_size(scaled_px(12.5))
+                                .text_color(if is_perm { pal.danger } else { pal.text_muted })
+                                .child(err.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(scaled_px(6.0))
+                                .when(is_perm, |d| {
+                                    d.child(
+                                        action_button(("col-grant", sid * 100 + col_idx), "获取权限", ButtonTone::Primary, false, pal)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.focus_handle.focus(window, cx);
+                                                this.active_tab_mut().active_side = side;
+                                                this.request_folder_permission(side, Some(col_idx), grant_dir.clone(), cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    action_button(("col-retry", sid * 100 + col_idx), "重试", ButtonTone::Secondary, false, pal)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.focus_handle.focus(window, cx);
+                                            let _ = &retry_dir;
+                                            this.reload_column_at(active_tab_id, side, col_idx, cx);
+                                        })),
+                                ),
+                        )
                         .into_any_element()
                 } else if item_count == 0 {
                     div()
@@ -8388,11 +8801,13 @@ impl LumenWindow {
                                                                 .object_fit(ObjectFit::Contain)
                                                                 .into_any_element()
                                                         } else {
-                                                            div()
-                                                                .text_size(scaled_px(13.0))
-                                                                .text_color(pal_copy.category_color(e.category))
-                                                                .child(pal_copy.category_glyph(e.category))
-                                                                .into_any_element()
+                                                            lumen_ui::entry_type_icon(
+                                                                &e.name,
+                                                                &e.ext,
+                                                                e.category,
+                                                                16.0,
+                                                                &pal_copy,
+                                                            )
                                                         }),
                                                 )
                                                 .child(
@@ -9295,8 +9710,8 @@ impl gpui::Render for LumenWindow {
         };
 
         // Home hides the empty preview pane unless items are staged; Gallery gives hero preview
-        // full width when shelf is empty; Columns caps shallow-depth preview width sensibly so
-        // 1-column views don't leave a 1000px empty slab.
+        // full width when shelf is empty; Columns expands preview dynamically into all remaining space
+        // and shrinks gracefully down to 248px as deeper columns open.
         let show_side_preview =
             preview_on && !is_home && !(!has_right_pane && active_vm == ViewMode::Gallery);
         let show_gallery_shelf_only =
@@ -9308,16 +9723,10 @@ impl gpui::Render for LumenWindow {
         } else if show_side_preview {
             if !has_right_pane && active_vm == ViewMode::Columns && active_is_fs {
                 let workspace_w = ((vp_w - sidebar_px) / scale_factor).max(520.0);
-                let min_p = 216.0f32;
-                let hard_cap = match self.preview.content {
-                    PreviewContent::Empty | PreviewContent::Folder { .. } => {
-                        (workspace_w * 0.36).clamp(240.0, 420.0)
-                    }
-                    _ => (workspace_w * 0.54).clamp(320.0, 620.0),
-                };
-                let auto_max = (workspace_w - 232.0).min(hard_cap).max(min_p);
-                let manual_max = (workspace_w - 232.0).max(min_p);
-                let auto_p = (workspace_w - (active_cols_len as f32) * 232.0).clamp(248.0, auto_max);
+                let min_p = 248.0f32;
+                let auto_max = (workspace_w - 232.0).max(min_p);
+                let manual_max = auto_max;
+                let auto_p = (workspace_w - (active_cols_len as f32) * 232.0).clamp(min_p, auto_max);
                 (auto_p + self.columns_preview_offset).clamp(min_p, manual_max)
             } else {
                 self.services.settings.preview_width.clamp(216.0, 760.0)
@@ -9691,6 +10100,15 @@ impl gpui::Render for LumenWindow {
             )
         });
 
+        if window.is_window_active()
+            && !self.address_editing
+            && self.inline_rename_target.is_none()
+            && self.dialog.is_none()
+            && window.focused(cx).is_none()
+        {
+            self.focus_handle.focus(window, cx);
+        }
+
         div()
             .id("lumen-root")
             .track_focus(&self.focus_handle)
@@ -9702,6 +10120,21 @@ impl gpui::Render for LumenWindow {
             .text_color(pal.text)
             .font_family(UI_FONT)
             .font_weight(FW_MEDIUM)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                let mut dirty = false;
+                if this.address_editing {
+                    this.address_editing = false;
+                    dirty = true;
+                }
+                if this.inline_rename_target.is_some() {
+                    this.inline_rename_target = None;
+                    dirty = true;
+                }
+                this.focus_handle.focus(window, cx);
+                if dirty {
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_drag_move::<DraggedPaths>(cx.listener(|_this, ev: &gpui::DragMoveEvent<DraggedPaths>, window, cx| {
                 if is_external_drag_active() {
@@ -9741,6 +10174,19 @@ impl gpui::Render for LumenWindow {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if let Some(src) = this.media_scrubbing {
+                    let b_opt = match src {
+                        MediaScrubSource::Waveform => this.preview.media.wave_bounds.get(),
+                        MediaScrubSource::Bar => this.preview.media.seek_bounds.get(),
+                    };
+                    if let Some(b) = b_opt {
+                        let w = f32::from(b.size.width).max(1.0);
+                        let ratio = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w)
+                            .clamp(0.0, 1.0);
+                        this.seek_media_ratio(ratio, cx);
+                    }
+                    return;
+                }
                 if let Some((start_pos, start_pan)) = this.preview_pan_drag {
                     let sf = (this.services.settings.scale_pct as f32 / 100.0).max(0.5);
                     let dx = (f32::from(ev.position.x) - f32::from(start_pos.x)) / sf;
@@ -9791,6 +10237,7 @@ impl gpui::Render for LumenWindow {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.media_scrubbing = None;
                 this.preview_pan_drag = None;
                 this.clear_spring_open();
                 if this.splitter.take().is_some() {

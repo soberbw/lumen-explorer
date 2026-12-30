@@ -376,7 +376,7 @@ pub fn extract_presentation_preview(path: &Path) -> Option<PresentationPreview> 
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "pptx" | "pptm") {
+    if !matches!(ext.as_str(), "pptx" | "pptm" | "ppsx" | "potx") {
         return None;
     }
     let f = File::open(path).ok()?;
@@ -385,7 +385,7 @@ pub fn extract_presentation_preview(path: &Path) -> Option<PresentationPreview> 
 }
 
 pub fn extract_presentation_preview_from_bytes(ext: &str, raw: &[u8]) -> Option<PresentationPreview> {
-    if !matches!(ext.to_ascii_lowercase().as_str(), "pptx" | "pptm") {
+    if !matches!(ext.to_ascii_lowercase().as_str(), "pptx" | "pptm" | "ppsx" | "potx") {
         return None;
     }
     let mut zip = ZipArchive::new(Cursor::new(raw)).ok()?;
@@ -634,6 +634,44 @@ fn extract_rtf_text(raw: &[u8]) -> String {
         .join("\n")
 }
 
+fn extract_legacy_ppt_text(raw: &[u8]) -> String {
+    // Scan PowerPoint 97-2003 binary record headers for TextCharsAtom (0x0FA0, UTF-16LE)
+    // and TextBytesAtom (0x0FA8, single-byte Latin1/ASCII).
+    let mut lines: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i + 8 <= raw.len() {
+        let rec_ver_inst = u16::from_le_bytes([raw[i], raw[i + 1]]);
+        let rec_type = u16::from_le_bytes([raw[i + 2], raw[i + 3]]);
+        let rec_len = u32::from_le_bytes([raw[i + 4], raw[i + 5], raw[i + 6], raw[i + 7]]) as usize;
+        let rec_ver = rec_ver_inst & 0x0F;
+        if rec_ver != 0x0F && (rec_type == 0x0FA0 || rec_type == 0x0FA8) && rec_len > 0 && rec_len <= 64 * 1024 && i + 8 + rec_len <= raw.len() {
+            let payload = &raw[i + 8..i + 8 + rec_len];
+            let s = if rec_type == 0x0FA0 && rec_len % 2 == 0 {
+                let u16s: Vec<u16> = payload
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else {
+                payload.iter().map(|&b| b as char).collect::<String>()
+            };
+            for part in s.split(['\r', '\n', '\u{000B}']) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() && trimmed.chars().any(|c| !c.is_control()) {
+                    lines.push(trimmed.to_owned());
+                }
+            }
+            i += 8 + rec_len;
+            if lines.len() >= 400 {
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    lines.join("\n")
+}
+
 /// Extracts readable structured preview text from a disk path.
 pub fn extract_document_preview(path: &Path) -> Option<DocumentPreview> {
     let ext = path
@@ -642,15 +680,23 @@ pub fn extract_document_preview(path: &Path) -> Option<DocumentPreview> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if matches!(ext.as_str(), "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub") {
+    if matches!(ext.as_str(), "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "potx" | "odt" | "ods" | "odp" | "epub") {
         let f = File::open(path).ok()?;
         let mut zip = ZipArchive::new(f).ok()?;
         return match ext.as_str() {
             "docx" | "docm" => extract_docx(&mut zip),
             "xlsx" | "xlsm" => extract_xlsx(&mut zip),
-            "pptx" | "pptm" => extract_pptx(&mut zip),
+            "pptx" | "pptm" | "ppsx" | "potx" => extract_pptx(&mut zip),
             _ => extract_opendoc_or_epub(&mut zip, &ext),
         };
+    }
+
+    if ext == "ppt" {
+        if let Ok(f) = File::open(path) {
+            let mut raw = Vec::new();
+            let _ = f.take(16 * 1024 * 1024).read_to_end(&mut raw);
+            return extract_document_preview_from_bytes("ppt", &raw);
+        }
     }
 
     if ext == "rtf" {
@@ -691,14 +737,27 @@ fn format_csv_preview(ext: &str, text: &str) -> Option<DocumentPreview> {
 /// Extracts readable structured preview text from in-memory file bytes (e.g., archive entries).
 pub fn extract_document_preview_from_bytes(ext: &str, raw: &[u8]) -> Option<DocumentPreview> {
     let ext = ext.to_ascii_lowercase();
-    if matches!(ext.as_str(), "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub") {
+    if matches!(ext.as_str(), "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "potx" | "odt" | "ods" | "odp" | "epub") {
         let mut zip = ZipArchive::new(Cursor::new(raw)).ok()?;
         return match ext.as_str() {
             "docx" | "docm" => extract_docx(&mut zip),
             "xlsx" | "xlsm" => extract_xlsx(&mut zip),
-            "pptx" | "pptm" => extract_pptx(&mut zip),
+            "pptx" | "pptm" | "ppsx" | "potx" => extract_pptx(&mut zip),
             _ => extract_opendoc_or_epub(&mut zip, &ext),
         };
+    }
+
+    if ext == "ppt" {
+        let text = extract_legacy_ppt_text(raw);
+        return Some(DocumentPreview {
+            kind_label: "PowerPoint 97-2003 (.ppt)".into(),
+            text: if text.is_empty() {
+                "旧版二进制 .ppt 幻灯片（暂未提取到内嵌文字，请点外部打开）".into()
+            } else {
+                text
+            },
+            thumbnail_jpeg: None,
+        });
     }
 
     if ext == "rtf" {
@@ -776,5 +835,18 @@ mod tests {
         assert_eq!(pres.slides.len(), 1);
         assert_eq!(pres.slides[0].title, "第一页标题");
         assert_eq!(pres.slides[0].image_paths, vec!["ppt/media/image1.png".to_owned()]);
+
+        let mut ppt_raw = Vec::new();
+        let utf16: Vec<u8> = "旧版幻灯片标题\r正文第二行"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        ppt_raw.extend_from_slice(&0x0000u16.to_le_bytes());
+        ppt_raw.extend_from_slice(&0x0FA0u16.to_le_bytes());
+        ppt_raw.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+        ppt_raw.extend_from_slice(&utf16);
+        let ppt_pv = extract_document_preview_from_bytes("ppt", &ppt_raw).expect("ppt binary");
+        assert!(ppt_pv.text.contains("旧版幻灯片标题"));
+        assert!(ppt_pv.text.contains("正文第二行"));
     }
 }

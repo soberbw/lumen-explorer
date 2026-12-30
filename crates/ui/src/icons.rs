@@ -1,6 +1,7 @@
-use gpui::{Hsla, Svg, Styled, svg};
+use gpui::{AnyElement, Hsla, IntoElement, ParentElement, Svg, Styled, div, svg};
+use lumen_core::FileCategory;
 
-use crate::theme::scaled_px;
+use crate::theme::{ThemePalette, hex, scaled_px};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiIcon {
@@ -71,4 +72,239 @@ pub fn ui_icon(icon: UiIcon, size_px: f32, color: Hsla) -> Svg {
         .size(scaled_px(size_px))
         .flex_shrink_0()
         .text_color(color)
+}
+
+const ARCHIVE_BOX_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8"/><path d="M3 8l1.6-3.6A2 2 0 0 1 6.4 3h11.2a2 2 0 0 1 1.8 1.4L21 8z"/><line x1="12" y1="3" x2="12" y2="14"/><rect x="10" y="13" width="4" height="3" rx="0.8"/></svg>"##;
+const BINARY_CHIP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.8"/><line x1="9" y1="2.5" x2="9" y2="6"/><line x1="15" y1="2.5" x2="15" y2="6"/><line x1="9" y1="18" x2="9" y2="21.5"/><line x1="15" y1="18" x2="15" y2="21.5"/><line x1="2.5" y1="9" x2="6" y2="9"/><line x1="2.5" y1="15" x2="6" y2="15"/><line x1="18" y1="9" x2="21.5" y2="9"/><line x1="18" y1="15" x2="21.5" y2="15"/></svg>"##;
+const SHORTCUT_LINK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M9 15L15 9"/><polyline points="10 9 15 9 15 14"/></svg>"##;
+const CODE_DOC_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="8.5 8.5 4.5 12 8.5 15.5"/><polyline points="15.5 8.5 19.5 12 15.5 15.5"/><line x1="13.5" y1="6.5" x2="10.5" y2="17.5"/></svg>"##;
+
+fn badge_pill(label: &'static str, accent: Hsla, size_px: f32) -> AnyElement {
+    let font_ratio = match label.len() {
+        1 => 0.52,
+        2 => 0.44,
+        3 => 0.34,
+        _ => 0.29,
+    };
+    div()
+        .w(scaled_px(size_px))
+        .h(scaled_px(size_px))
+        .flex_shrink_0()
+        .rounded(scaled_px((size_px * 0.22).max(3.5)))
+        .bg(accent.opacity(0.15))
+        .border_1()
+        .border_color(accent.opacity(0.32))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(scaled_px((size_px * font_ratio).clamp(7.0, 18.0)))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(accent)
+        .child(label)
+        .into_any_element()
+}
+
+/// Renders a crisp, theme-aware file/folder icon covering code, font, archive, binary,
+/// shortcut, and document formats cleanly (avoiding blank white OS paper icons).
+pub fn entry_type_icon(
+    name: &str,
+    ext: &str,
+    cat: FileCategory,
+    size_px: f32,
+    pal: &ThemePalette,
+) -> AnyElement {
+    let low_ext = ext.to_ascii_lowercase();
+    let low_name = name.to_ascii_lowercase();
+
+    match low_ext.as_str() {
+        "js" | "cjs" | "mjs" => return badge_pill("JS", hex(if pal.dark { 0xFACC15 } else { 0xCA8A04 }), size_px),
+        "ts" | "mts" | "cts" => return badge_pill("TS", hex(if pal.dark { 0x38BDF8 } else { 0x0284C7 }), size_px),
+        "tsx" | "jsx" => return badge_pill("JSX", hex(if pal.dark { 0x22D3EE } else { 0x0891B2 }), size_px),
+        "json" | "jsonc" => return badge_pill("{}", hex(if pal.dark { 0xFBBF24 } else { 0xD97706 }), size_px),
+        "css" | "scss" | "less" => return badge_pill("#", hex(if pal.dark { 0x60A5FA } else { 0x2563EB }), size_px),
+        "html" | "htm" | "xhtml" => return badge_pill("<>", hex(if pal.dark { 0xFB7185 } else { 0xE11D48 }), size_px),
+        "vue" | "svelte" => return badge_pill("UI", hex(if pal.dark { 0x34D399 } else { 0x059669 }), size_px),
+        "py" | "pyw" => return badge_pill("PY", hex(if pal.dark { 0x60A5FA } else { 0x2563EB }), size_px),
+        "rs" => return badge_pill("RS", hex(if pal.dark { 0xFB923C } else { 0xEA580C }), size_px),
+        "go" => return badge_pill("GO", hex(if pal.dark { 0x22D3EE } else { 0x0891B2 }), size_px),
+        "java" | "kt" => return badge_pill("JV", hex(if pal.dark { 0xF87171 } else { 0xDC2626 }), size_px),
+        "c" | "cpp" | "cc" | "h" | "hpp" | "cs" => return badge_pill("C+", hex(if pal.dark { 0x60A5FA } else { 0x2563EB }), size_px),
+        "sql" | "db" | "sqlite" => return badge_pill("DB", hex(if pal.dark { 0x34D399 } else { 0x059669 }), size_px),
+        "md" | "markdown" | "mdx" => return badge_pill("MD", hex(if pal.dark { 0x818CF8 } else { 0x4F46E5 }), size_px),
+        "pdf" => return badge_pill("PDF", hex(if pal.dark { 0xF87171 } else { 0xDC2626 }), size_px),
+        "doc" | "docx" | "docm" | "wps" => return badge_pill("W", hex(if pal.dark { 0x60A5FA } else { 0x2563EB }), size_px),
+        "xls" | "xlsx" | "xlsm" | "csv" | "tsv" | "et" => return badge_pill("X", hex(if pal.dark { 0x4ADE80 } else { 0x16A34A }), size_px),
+        "ppt" | "pptx" | "pptm" | "dps" => return badge_pill("P", hex(if pal.dark { 0xFB923C } else { 0xEA580C }), size_px),
+        "ttf" | "otf" | "woff" | "woff2" | "ttc" | "eot" => {
+            return badge_pill("Aa", hex(if pal.dark { 0xC084FC } else { 0x9333EA }), size_px);
+        }
+        "lnk" | "url" => {
+            let accent = hex(if pal.dark { 0x38BDF8 } else { 0x0284C7 });
+            return div()
+                .w(scaled_px(size_px))
+                .h(scaled_px(size_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .data(SHORTCUT_LINK_SVG)
+                        .size(scaled_px(size_px * 0.92))
+                        .text_color(accent),
+                )
+                .into_any_element();
+        }
+        "pak" | "asar" | "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "tgz"
+        | "iso" | "cab" => {
+            let accent = pal.category_color(FileCategory::Archive);
+            return div()
+                .w(scaled_px(size_px))
+                .h(scaled_px(size_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .data(ARCHIVE_BOX_SVG)
+                        .size(scaled_px(size_px * 0.92))
+                        .text_color(accent),
+                )
+                .into_any_element();
+        }
+        "bin" | "dat" | "wasm" | "node" | "dll" | "sys" | "lib" | "so" | "pdb" | "exe"
+        | "msi" => {
+            let accent = if matches!(low_ext.as_str(), "exe" | "msi") {
+                pal.category_color(FileCategory::Executable)
+            } else {
+                hex(if pal.dark { 0x94A3B8 } else { 0x64748B })
+            };
+            return div()
+                .w(scaled_px(size_px))
+                .h(scaled_px(size_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .data(BINARY_CHIP_SVG)
+                        .size(scaled_px(size_px * 0.92))
+                        .text_color(accent),
+                )
+                .into_any_element();
+        }
+        "yml" | "yaml" | "toml" | "xml" | "ini" | "conf" | "cfg" | "env" | "sh" | "ps1"
+        | "bat" | "cmd" => {
+            return div()
+                .w(scaled_px(size_px))
+                .h(scaled_px(size_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .data(CODE_DOC_SVG)
+                        .size(scaled_px(size_px * 0.92))
+                        .text_color(pal.category_color(FileCategory::Code)),
+                )
+                .into_any_element();
+        }
+        _ => {}
+    }
+
+    if matches!(
+        low_name.as_str(),
+        "license" | "license.txt" | "readme" | "changelog" | "version" | "notice" | "authors"
+            | "makefile" | "dockerfile" | ".gitignore" | ".gitattributes" | ".npmrc"
+    ) {
+        return div()
+            .w(scaled_px(size_px))
+            .h(scaled_px(size_px))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(ui_icon(
+                UiIcon::Documents,
+                size_px * 0.92,
+                hex(if pal.dark { 0x94A3B8 } else { 0x64748B }),
+            ))
+            .into_any_element();
+    }
+
+    match cat {
+        FileCategory::Folder => div()
+            .w(scaled_px(size_px))
+            .h(scaled_px(size_px))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(scaled_px(size_px * 0.88))
+            .text_color(pal.category_color(cat))
+            .child(pal.category_glyph(cat))
+            .into_any_element(),
+        FileCategory::Image => ui_icon(UiIcon::Pictures, size_px * 0.92, pal.category_color(cat)).into_any_element(),
+        FileCategory::Video => ui_icon(UiIcon::Videos, size_px * 0.92, pal.category_color(cat)).into_any_element(),
+        FileCategory::Audio => ui_icon(UiIcon::Music, size_px * 0.92, pal.category_color(cat)).into_any_element(),
+        FileCategory::Code => div()
+            .w(scaled_px(size_px))
+            .h(scaled_px(size_px))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .data(CODE_DOC_SVG)
+                    .size(scaled_px(size_px * 0.92))
+                    .text_color(pal.category_color(cat)),
+            )
+            .into_any_element(),
+        FileCategory::Font => badge_pill("Aa", pal.category_color(cat), size_px),
+        FileCategory::Archive => div()
+            .w(scaled_px(size_px))
+            .h(scaled_px(size_px))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .data(ARCHIVE_BOX_SVG)
+                    .size(scaled_px(size_px * 0.92))
+                    .text_color(pal.category_color(cat)),
+            )
+            .into_any_element(),
+        FileCategory::Document | FileCategory::Other => div()
+            .w(scaled_px(size_px))
+            .h(scaled_px(size_px))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(ui_icon(
+                UiIcon::Documents,
+                size_px * 0.92,
+                hex(if pal.dark { 0x94A3B8 } else { 0x64748B }),
+            ))
+            .into_any_element(),
+        FileCategory::Executable => div()
+            .w(scaled_px(size_px))
+            .h(scaled_px(size_px))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .data(BINARY_CHIP_SVG)
+                    .size(scaled_px(size_px * 0.92))
+                    .text_color(pal.category_color(cat)),
+            )
+            .into_any_element(),
+    }
 }

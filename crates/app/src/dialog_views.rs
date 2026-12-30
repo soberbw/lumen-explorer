@@ -174,6 +174,12 @@ pub fn render_active_dialog(
                     | PreviewContent::MediaThumb { .. }
                     | PreviewContent::Pdf { .. }
                     | PreviewContent::Presentation { .. }
+            ) || matches!(
+                &win.preview.content,
+                PreviewContent::Markdown {
+                    rendered_page: Some(_),
+                    ..
+                } if !win.preview.md_show_source
             );
             let preview_el = render_preview_body(
                 &win.preview,
@@ -1622,8 +1628,9 @@ pub fn render_active_dialog(
                         .gap(scaled_px(12.0))
                         .child(
                             action_button("st-ok", "完成", ButtonTone::Primary, false, pal)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.dialog = None;
+                                    this.focus_handle.focus(window, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -1641,8 +1648,10 @@ pub fn render_active_dialog(
         .flex()
         .items_center()
         .justify_center()
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(|this, _, window, cx| {
             this.dialog = None;
+            this.stop_active_media(cx);
+            this.focus_handle.focus(window, cx);
             cx.notify();
         }))
         .child(
@@ -1681,9 +1690,10 @@ pub fn render_active_dialog(
                         .when_some(header_extra, |d, ex| d.child(div().flex_shrink_0().child(ex)))
                         .child(
                             lumen_ui::icon_svg_btn("dlg-close", lumen_ui::UiIcon::Close, 14.0, false, false, pal).on_click(
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     this.dialog = None;
                                     this.stop_active_media(cx);
+                                    this.focus_handle.focus(window, cx);
                                     cx.notify();
                                 }),
                             ),

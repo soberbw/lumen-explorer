@@ -9,7 +9,7 @@ use gpui::{
     App, Bounds, HighlightStyle, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Point,
     RenderImage, ScrollDelta, Styled, StyledText, Window, canvas, div, img, prelude::*, relative,
 };
-use lumen_core::format::{format_duration_ms, format_exact_bytes, format_size, format_timestamp_full_ms};
+use lumen_core::format::{format_duration_ms, format_size, format_timestamp_full_ms};
 use lumen_core::{Entry, FileCategory};
 use lumen_formats::archive::{ArchiveEntryInfo, is_previewable_archive_image};
 use lumen_formats::highlight::{HighlightedLine, highlight_code};
@@ -38,11 +38,11 @@ use crate::state::{bgra_to_render_image, rgba_to_render_image};
 #[derive(Debug, Clone)]
 pub struct ArchiveImagePreview {
     pub full_path: String,
-    pub name: String,
     pub size: u64,
     pub image: Arc<RenderImage>,
     pub width: u32,
     pub height: u32,
+    pub hi_res: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +65,8 @@ pub struct PptSlidePreview {
 pub struct PreviewExtraHooks {
     pub on_toggle_md_source: Option<Rc<dyn Fn(&mut Window, &mut App) + 'static>>,
     pub on_select_archive_img: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
+    pub on_load_archive_img: Option<Rc<dyn Fn(&Path, &str, u64, &mut Window, &mut App) + 'static>>,
+    pub on_open_archive_dir: Option<Rc<dyn Fn(&Path, &str, &mut Window, &mut App) + 'static>>,
     pub on_select_ppt_slide: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
     pub on_select_ppt_img: Option<Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>>,
     pub on_open_archive: Option<Rc<dyn Fn(&Path, &mut Window, &mut App) + 'static>>,
@@ -83,6 +85,7 @@ pub enum PreviewContent {
     },
     MediaThumb {
         image: Option<Arc<RenderImage>>,
+        waveform: Vec<f32>,
         width: u32,
         height: u32,
         duration_ms: u64,
@@ -97,6 +100,7 @@ pub enum PreviewContent {
         doc_label: &'static str,
         doc: MdDocument,
         images: HashMap<String, MdImageAsset>,
+        rendered_page: Option<Arc<RenderImage>>,
         raw_text: String,
         lines: Vec<HighlightedLine>,
         encoding: String,
@@ -151,6 +155,13 @@ pub struct PreviewImageHooks {
     pub on_reset: Rc<dyn Fn(&mut Window, &mut App) + 'static>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaScrubSource {
+    #[default]
+    Bar,
+    Waveform,
+}
+
 #[derive(Clone, Default)]
 pub struct PreviewMediaState {
     pub ready: bool,
@@ -163,12 +174,13 @@ pub struct PreviewMediaState {
     pub frame_seq: u64,
     pub error: Option<String>,
     pub seek_bounds: Arc<Cell<Option<Bounds<Pixels>>>>,
+    pub wave_bounds: Arc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 #[derive(Clone)]
 pub struct PreviewMediaHooks {
     pub on_toggle_play: Rc<dyn Fn(&mut Window, &mut App) + 'static>,
-    pub on_seek_ratio: Rc<dyn Fn(f32, &mut Window, &mut App) + 'static>,
+    pub on_scrub_start: Rc<dyn Fn(MediaScrubSource, f32, &mut Window, &mut App) + 'static>,
     pub on_toggle_mute: Rc<dyn Fn(&mut Window, &mut App) + 'static>,
 }
 
@@ -319,6 +331,7 @@ fn build_rich_doc_preview(
     tp: TextPreview,
     dark: bool,
     archive_ctx: Option<(&Path, &str)>,
+    rendered_page: Option<Arc<RenderImage>>,
     cancel: &AtomicBool,
 ) -> PreviewContent {
     let lines = highlight_code(display_path, &tp.text, dark, 420);
@@ -361,6 +374,7 @@ fn build_rich_doc_preview(
         doc_label,
         doc,
         images,
+        rendered_page,
         raw_text: tp.text,
         lines,
         encoding: tp.encoding.label().to_owned(),
@@ -368,12 +382,44 @@ fn build_rich_doc_preview(
     }
 }
 
-pub fn load_pptx_slide_assets(
+pub fn load_single_archive_image(
+    archive_path: &Path,
+    inner_path: &str,
+    size: u64,
+) -> Option<ArchiveImagePreview> {
+    let bytes = read_archive_entry_bytes_smart(archive_path, inner_path, 24 * 1024 * 1024).ok()?;
+    let ext = inner_path.rsplit('.').next().unwrap_or("");
+    let bmp = load_preview_image_from_bytes(ext, &bytes, 1400)?;
+    let ri = preview_bmp_to_render(&bmp)?;
+    Some(ArchiveImagePreview {
+        full_path: inner_path.to_owned(),
+        size,
+        image: ri,
+        width: bmp.orig_width,
+        height: bmp.orig_height,
+        hi_res: true,
+    })
+}
+
+pub fn sort_pptx_slide_assets(assets: &mut [MdImageAsset]) {
+    assets.sort_by(|a, b| {
+        let is_strip = |img: &MdImageAsset| img.width >= img.height.saturating_mul(4) && img.height < 240;
+        let sa = is_strip(a);
+        let sb = is_strip(b);
+        sa.cmp(&sb).then_with(|| {
+            let area_a = u64::from(a.width) * u64::from(a.height);
+            let area_b = u64::from(b.width) * u64::from(b.height);
+            area_b.cmp(&area_a)
+        })
+    });
+}
+
+pub fn load_pptx_slide_assets_named(
     path: &Path,
     archive_source: Option<&(PathBuf, String)>,
     image_paths: &[String],
     max_img_px: u32,
-) -> Vec<MdImageAsset> {
+) -> Vec<(String, MdImageAsset)> {
     if image_paths.is_empty() {
         return Vec::new();
     }
@@ -391,14 +437,31 @@ pub fn load_pptx_slide_assets(
         let ext = img_name.rsplit('.').next().unwrap_or("");
         if let Some(bmp) = load_preview_image_from_bytes(ext, &bytes, max_img_px) {
             if let Some(ri) = preview_bmp_to_render(&bmp) {
-                out.push(MdImageAsset {
-                    image: ri,
-                    width: bmp.orig_width,
-                    height: bmp.orig_height,
-                });
+                out.push((
+                    img_name,
+                    MdImageAsset {
+                        image: ri,
+                        width: bmp.orig_width,
+                        height: bmp.orig_height,
+                    },
+                ));
             }
         }
     }
+    out
+}
+
+pub fn load_pptx_slide_assets(
+    path: &Path,
+    archive_source: Option<&(PathBuf, String)>,
+    image_paths: &[String],
+    max_img_px: u32,
+) -> Vec<MdImageAsset> {
+    let mut out: Vec<MdImageAsset> = load_pptx_slide_assets_named(path, archive_source, image_paths, max_img_px)
+        .into_iter()
+        .map(|(_, a)| a)
+        .collect();
+    sort_pptx_slide_assets(&mut out);
     out
 }
 
@@ -468,10 +531,10 @@ pub fn load_preview_sync(
         let max_read = if entry.category == FileCategory::Image
             || matches!(
                 ext.as_str(),
-                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub"
+                "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "potx" | "ppt" | "odt" | "ods" | "odp" | "epub"
             )
         {
-            32 * 1024 * 1024
+            64 * 1024 * 1024
         } else {
             512 * 1024
         };
@@ -508,11 +571,19 @@ pub fn load_preview_sync(
                     tp,
                     dark,
                     Some((archive_path, inner_path)),
+                    None,
                     cancel,
                 );
             }
         }
         if is_html {
+            let rendered_page = lumen_platform::html_render::render_html_bytes_preview(
+                &bytes,
+                inner_path,
+                max_img_px.max(1800),
+                cancel,
+            )
+            .and_then(|bmp| preview_bmp_to_render(&bmp));
             let tp = decode_text_smart_bytes(&bytes, 384 * 1024);
             if !tp.is_binary {
                 let doc = html_to_markdown_doc(&tp.text, 500);
@@ -523,18 +594,19 @@ pub fn load_preview_sync(
                     tp,
                     dark,
                     Some((archive_path, inner_path)),
+                    rendered_page,
                     cancel,
                 );
             }
         }
-        if matches!(ext.as_str(), "pptx" | "pptm") {
+        if matches!(ext.as_str(), "pptx" | "pptm" | "ppsx" | "potx") {
             if let Some(pres) = extract_presentation_preview_from_bytes(&ext, &bytes) {
                 return build_presentation_preview(pres, &entry.path, archive_source, 1400);
             }
         }
         if matches!(
             ext.as_str(),
-            "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ods" | "odp" | "epub" | "rtf" | "csv" | "tsv"
+            "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "potx" | "ppt" | "odt" | "ods" | "odp" | "epub" | "rtf" | "csv" | "tsv"
         ) {
             if let Some(doc) = lumen_formats::office::extract_document_preview_from_bytes(&ext, &bytes) {
                 let thumb = doc
@@ -587,6 +659,7 @@ pub fn load_preview_sync(
                     let m = meta.unwrap_or_default();
                     return PreviewContent::MediaThumb {
                         image: Some(ri),
+                        waveform: Vec::new(),
                         width: m.width,
                         height: m.height,
                         duration_ms: m.duration_ms,
@@ -621,17 +694,25 @@ pub fn load_preview_sync(
         match read_text_smart(&entry.path, 256 * 1024) {
             Ok(tp) if !tp.is_binary => {
                 let doc = parse_markdown(&tp.text, 500);
-                return build_rich_doc_preview("Markdown", doc, &entry.path, tp, dark, None, cancel);
+                return build_rich_doc_preview("Markdown", doc, &entry.path, tp, dark, None, None, cancel);
             }
             Ok(_) => {}
             Err(e) => return PreviewContent::Error(format!("读取失败：{e}")),
         }
     }
     if is_html {
+        let rendered_page = lumen_platform::html_render::render_html_file_preview(
+            &entry.path,
+            entry.modified_ms,
+            entry.size,
+            max_img_px.max(1800),
+            cancel,
+        )
+        .and_then(|bmp| preview_bmp_to_render(&bmp));
         match read_text_smart(&entry.path, 384 * 1024) {
             Ok(tp) if !tp.is_binary => {
                 let doc = html_to_markdown_doc(&tp.text, 500);
-                return build_rich_doc_preview("HTML", doc, &entry.path, tp, dark, None, cancel);
+                return build_rich_doc_preview("HTML", doc, &entry.path, tp, dark, None, rendered_page, cancel);
             }
             Ok(_) => {}
             Err(e) => return PreviewContent::Error(format!("读取失败：{e}")),
@@ -649,7 +730,7 @@ pub fn load_preview_sync(
         };
     }
 
-    if matches!(ext.as_str(), "pptx" | "pptm") {
+    if matches!(ext.as_str(), "pptx" | "pptm" | "ppsx" | "potx") {
         if let Some(pres) = extract_presentation_preview(&entry.path) {
             return build_presentation_preview(pres, &entry.path, None, 1400);
         }
@@ -663,6 +744,9 @@ pub fn load_preview_sync(
             | "xlsm"
             | "pptx"
             | "pptm"
+            | "ppsx"
+            | "potx"
+            | "ppt"
             | "odt"
             | "ods"
             | "odp"
@@ -714,16 +798,41 @@ pub fn load_preview_sync(
             }
             PreviewContent::Error("无法解码该图片格式".into())
         }
-        FileCategory::Video | FileCategory::Audio => {
+        FileCategory::Video => {
             let meta = read_media_metadata(&entry.path).unwrap_or_default();
             let thumb = load_thumbnail(&entry.path, max_img_px)
                 .and_then(|t| rgba_to_render_image(&t));
             PreviewContent::MediaThumb {
                 image: thumb,
+                waveform: Vec::new(),
                 width: meta.width,
                 height: meta.height,
                 duration_ms: meta.duration_ms,
                 fps_milli: meta.fps_milli,
+            }
+        }
+        FileCategory::Audio => {
+            let mut meta = read_media_metadata(&entry.path).unwrap_or_default();
+            let waveform = match lumen_platform::media_player::extract_audio_waveform(
+                &entry.path,
+                84,
+                cancel,
+            ) {
+                Some((bars, dur_ms)) => {
+                    if meta.duration_ms == 0 && dur_ms > 0 {
+                        meta.duration_ms = dur_ms;
+                    }
+                    bars
+                }
+                None => Vec::new(),
+            };
+            PreviewContent::MediaThumb {
+                image: None,
+                waveform,
+                width: 0,
+                height: 0,
+                duration_ms: meta.duration_ms,
+                fps_milli: 0,
             }
         }
         FileCategory::Archive => match list_archive_smart(&entry.path) {
@@ -732,30 +841,27 @@ pub fn load_preview_sync(
                     .iter()
                     .any(|e| !e.is_dir && is_previewable_archive_image(&e.full_path))
                 {
-                    extract_archive_preview_images_smart(&entry.path, 12, 16 * 1024 * 1024)
+                    extract_archive_preview_images_smart(&entry.path, 48, 16 * 1024 * 1024)
                 } else {
                     Vec::new()
                 };
                 let mut images = Vec::with_capacity(raw_imgs.len());
-                for (full_path, size, bytes) in raw_imgs {
+                for (img_i, (full_path, size, bytes)) in raw_imgs.into_iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
                     let ext = full_path.rsplit('.').next().unwrap_or("");
-                    if let Some(bmp) = load_preview_image_from_bytes(ext, &bytes, 1400) {
+                    let hi_res = img_i == 0;
+                    let decode_px = if hi_res { 1400 } else { 160 };
+                    if let Some(bmp) = load_preview_image_from_bytes(ext, &bytes, decode_px) {
                         if let Some(ri) = preview_bmp_to_render(&bmp) {
-                            let name = full_path
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(&full_path)
-                                .to_owned();
                             images.push(ArchiveImagePreview {
                                 full_path,
-                                name,
                                 size,
                                 image: ri,
                                 width: bmp.orig_width,
                                 height: bmp.orig_height,
+                                hi_res,
                             });
                         }
                     }
@@ -1064,13 +1170,16 @@ pub fn render_quicklook_header_meta(
         PreviewContent::Markdown {
             doc_label,
             images,
+            rendered_page,
             lines,
             encoding,
             truncated,
             ..
         } => {
             let show_source = state.md_show_source;
-            let meta_lbl = if !images.is_empty() && !show_source {
+            let meta_lbl = if rendered_page.is_some() && !show_source {
+                format!("{doc_label} · 网页渲染")
+            } else if !images.is_empty() && !show_source {
                 format!(
                     "{doc_label} · {}图{}",
                     images.len(),
@@ -1439,6 +1548,7 @@ pub fn render_preview_body(
         }
         PreviewContent::MediaThumb {
             image,
+            waveform,
             duration_ms,
             ..
         } => {
@@ -1450,8 +1560,16 @@ pub fn render_preview_body(
             let live_frame = if is_video {
                 state.media.frame.clone().or_else(|| image.clone())
             } else {
-                image.clone()
+                None
             };
+            let total_ms = state.media.duration_ms.max(*duration_ms);
+            let pos_ms = state.media.position_ms.min(total_ms.max(state.media.position_ms));
+            let frac = if total_ms > 0 {
+                (pos_ms as f32 / total_ms as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
             let visual_el = if is_video {
                 if let Some(ri) = live_frame {
                     preview_image_box(
@@ -1493,51 +1611,81 @@ pub fn render_preview_body(
                         )
                         .into_any_element()
                 }
-            } else if let Some(ri) = live_frame {
-                let art_h = if large { 240.0 } else { 130.0 };
-                preview_image_box(ri, Some(scaled_px(art_h)), scaled_px(6.0), None, None)
             } else {
-                let ext_label = if entry.ext.is_empty() {
-                    "AUDIO".to_owned()
+                // Interactive scrubbable audio waveform card (click or drag anywhere to seek)
+                let wave_bars: Vec<f32> = if waveform.is_empty() {
+                    (0..64)
+                        .map(|i| {
+                            let t = i as f32 * 0.35;
+                            0.18 + 0.14 * t.sin().abs()
+                        })
+                        .collect()
                 } else {
-                    entry.ext.to_ascii_uppercase()
+                    waveform.clone()
                 };
+                let bar_count = wave_bars.len().max(1);
+                let wave_h = if large { 188.0 } else { 126.0 };
+                let bounds_cell = state.media.wave_bounds.clone();
+                let bounds_click = state.media.wave_bounds.clone();
+                let on_scrub = media_hooks.map(|mh| mh.on_scrub_start.clone());
+                let played_bars = ((frac * bar_count as f32).round() as usize).min(bar_count);
+
                 div()
+                    .id("media-waveform-scrub")
+                    .relative()
                     .w_full()
-                    .h(scaled_px(if large { 140.0 } else { 92.0 }))
+                    .h(scaled_px(wave_h))
                     .flex_shrink_0()
-                    .rounded(scaled_px(8.0))
+                    .px(scaled_px(14.0))
+                    .py(scaled_px(16.0))
+                    .rounded(scaled_px(10.0))
                     .bg(pal.input_bg)
                     .border_1()
                     .border_color(pal.line)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(scaled_px(6.0))
+                    .cursor_pointer()
+                    .when_some(on_scrub, |d, cb| {
+                        d.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(b) = bounds_click.get() {
+                                let w = f32::from(b.size.width).max(1.0);
+                                let ratio = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w)
+                                    .clamp(0.0, 1.0);
+                                cb(MediaScrubSource::Waveform, ratio, window, cx);
+                            }
+                        })
+                    })
                     .child(
-                        div()
-                            .text_size(scaled_px(if large { 36.0 } else { 28.0 }))
-                            .text_color(pal.category_color(FileCategory::Audio))
-                            .child(pal.category_glyph(FileCategory::Audio)),
+                        canvas(
+                            move |bounds, _w, _cx| {
+                                bounds_cell.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size_full()
+                        .absolute()
+                        .top_0()
+                        .left_0(),
                     )
                     .child(
                         div()
-                            .text_size(scaled_px(11.0))
-                            .font_weight(FW_SEMIBOLD)
-                            .text_color(pal.text_subtle)
-                            .child(ext_label),
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .gap(scaled_px(2.0))
+                            .children(wave_bars.into_iter().enumerate().map(|(bi, amp)| {
+                                let h_ratio = amp.clamp(0.08, 1.0);
+                                let active = bi < played_bars || (total_ms > 0 && bi == played_bars && frac > 0.0);
+                                div()
+                                    .flex_1()
+                                    .min_w(scaled_px(1.5))
+                                    .h(relative(h_ratio))
+                                    .rounded(scaled_px(999.0))
+                                    .bg(if active { pal.accent } else { pal.line_strong })
+                            })),
                     )
                     .into_any_element()
             };
 
-            let total_ms = state.media.duration_ms.max(*duration_ms);
-            let pos_ms = state.media.position_ms.min(total_ms.max(state.media.position_ms));
-            let frac = if total_ms > 0 {
-                (pos_ms as f32 / total_ms as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
             let pos_str = if pos_ms == 0 {
                 "00:00".to_owned()
             } else {
@@ -1558,7 +1706,7 @@ pub fn render_preview_body(
             let p_clone = entry.path.clone();
             let controls_el = media_hooks.map(|mh| {
                 let on_toggle = mh.on_toggle_play.clone();
-                let on_seek = mh.on_seek_ratio.clone();
+                let on_scrub = mh.on_scrub_start.clone();
                 let on_mute = mh.on_toggle_mute.clone();
                 let ext_cb = open_ext_rc.clone();
                 let bounds_cell = state.media.seek_bounds.clone();
@@ -1652,7 +1800,7 @@ pub fn render_preview_body(
                                     let w = f32::from(b.size.width).max(1.0);
                                     let ratio = ((f32::from(ev.position.x) - f32::from(b.origin.x)) / w)
                                         .clamp(0.0, 1.0);
-                                    on_seek(ratio, window, cx);
+                                    on_scrub(MediaScrubSource::Bar, ratio, window, cx);
                                 }
                             })
                             .child(
@@ -1709,75 +1857,96 @@ pub fn render_preview_body(
             page_count,
             image,
         } => {
-            header_right = Some(subtle_tag(
-                format!("PDF · {}/{} 页", page_index + 1, (*page_count).max(1)),
-                pal,
-            ));
-            div()
-                .w_full()
-                .flex_1()
-                .min_h_0()
+            let p_clone = entry.path.clone();
+            let has_prev = *page_index > 0;
+            let has_next = page_index + 1 < *page_count;
+            let pdf_nav = div()
                 .flex()
-                .flex_col()
-                .gap(scaled_px(8.0))
-                .when_some(image.clone(), |d, ri| {
-                    d.child(preview_image_box(
-                        ri,
-                        None,
-                        scaled_px(2.0),
-                        Some(pal),
-                        img_hooks.map(|h| (state, h, pal)),
-                    ))
+                .items_center()
+                .gap(scaled_px(4.0))
+                .child(subtle_tag(
+                    format!("PDF · {}/{}", page_index + 1, (*page_count).max(1)),
+                    pal,
+                ))
+                .when_some(on_pdf_prev, |d, cb| {
+                    let mut b = lumen_ui::icon_svg_btn(
+                        "pdf-prev",
+                        lumen_ui::UiIcon::ChevronLeft,
+                        12.0,
+                        false,
+                        !has_prev,
+                        pal,
+                    );
+                    if has_prev {
+                        b = b.on_click(move |_, w, cx| cb(w, cx));
+                    }
+                    d.child(b)
                 })
-                .child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_between()
-                        .gap(scaled_px(8.0))
-                        .child(
-                            div()
-                                .text_size(scaled_px(12.0))
-                                .text_color(pal.text_muted)
-                                .child(format!("第 {} / {} 页", page_index + 1, (*page_count).max(1))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(scaled_px(6.0))
-                                .when_some(on_pdf_prev, |d, cb| {
-                                    let dis = *page_index == 0;
-                                    let mut b = lumen_ui::action_button(
-                                        "pdf-prev",
-                                        "上一页",
-                                        lumen_ui::ButtonTone::Secondary,
-                                        dis,
-                                        pal,
-                                    );
-                                    if !dis {
-                                        b = b.on_click(move |_, w, cx| cb(w, cx));
-                                    }
-                                    d.child(b)
-                                })
-                                .when_some(on_pdf_next, |d, cb| {
-                                    let dis = page_index + 1 >= *page_count;
-                                    let mut b = lumen_ui::action_button(
-                                        "pdf-next",
-                                        "下一页",
-                                        lumen_ui::ButtonTone::Secondary,
-                                        dis,
-                                        pal,
-                                    );
-                                    if !dis {
-                                        b = b.on_click(move |_, w, cx| cb(w, cx));
-                                    }
-                                    d.child(b)
-                                }),
-                        ),
-                )
-                .into_any_element()
+                .when_some(on_pdf_next, |d, cb| {
+                    let mut b = lumen_ui::icon_svg_btn(
+                        "pdf-next",
+                        lumen_ui::UiIcon::ChevronRight,
+                        12.0,
+                        false,
+                        !has_next,
+                        pal,
+                    );
+                    if has_next {
+                        b = b.on_click(move |_, w, cx| cb(w, cx));
+                    }
+                    d.child(b)
+                })
+                .when_some(open_ext_rc.clone(), |d, cb| {
+                    d.child(
+                        lumen_ui::icon_btn("pdf-open-ext", "外部", false, false, pal)
+                            .on_click(move |_, w, cx| cb(&p_clone, w, cx)),
+                    )
+                });
+            if !large {
+                header_right = Some(pdf_nav.into_any_element());
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when_some(image.clone(), |d, ri| {
+                        d.child(preview_image_box(
+                            ri,
+                            None,
+                            scaled_px(2.0),
+                            Some(pal),
+                            img_hooks.map(|h| (state, h, pal)),
+                        ))
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(scaled_px(8.0))
+                    .when_some(image.clone(), |d, ri| {
+                        d.child(preview_image_box(
+                            ri,
+                            None,
+                            scaled_px(2.0),
+                            Some(pal),
+                            img_hooks.map(|h| (state, h, pal)),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_end()
+                            .child(pdf_nav),
+                    )
+                    .into_any_element()
+            }
         }
         PreviewContent::Document {
             kind_label,
@@ -1869,6 +2038,7 @@ pub fn render_preview_body(
             doc_label,
             doc,
             images,
+            rendered_page,
             raw_text,
             lines,
             encoding,
@@ -1879,7 +2049,9 @@ pub fn render_preview_body(
             let show_source = state.md_show_source;
             let on_toggle_src = extra_hooks.and_then(|h| h.on_toggle_md_source.clone());
 
-            let meta_lbl = if !images.is_empty() && !show_source {
+            let meta_lbl = if rendered_page.is_some() && !show_source {
+                format!("{doc_label} · 网页渲染")
+            } else if !images.is_empty() && !show_source {
                 format!(
                     "{doc_label} · {}图{}",
                     images.len(),
@@ -1919,25 +2091,45 @@ pub fn render_preview_body(
                     )
                 });
 
-            let body_el = if show_source {
-                render_code_lines_box(lines, *truncated, encoding, large, media_max_h, pal, false)
+            let out_el = if !show_source {
+                if let Some(page_ri) = rendered_page {
+                    let zoom_ctx = img_hooks.map(|h| (state, h, pal));
+                    preview_image_box(
+                        page_ri.clone(),
+                        if large { Some(media_max_h) } else { None },
+                        scaled_px(4.0),
+                        Some(pal),
+                        zoom_ctx,
+                    )
+                } else {
+                    let body_el = render_markdown_doc_box(doc, images, large, media_max_h, pal);
+                    wrap_copy_corner_box(
+                        "pv-copy-md",
+                        txt_for_copy,
+                        large,
+                        pal,
+                        on_copied.clone(),
+                        body_el,
+                    )
+                }
             } else {
-                render_markdown_doc_box(doc, images, large, media_max_h, pal)
+                let body_el =
+                    render_code_lines_box(lines, *truncated, encoding, large, media_max_h, pal, false);
+                wrap_copy_corner_box(
+                    "pv-copy-md",
+                    txt_for_copy,
+                    large,
+                    pal,
+                    on_copied.clone(),
+                    body_el,
+                )
             };
-            let boxed = wrap_copy_corner_box(
-                "pv-copy-md",
-                txt_for_copy,
-                large,
-                pal,
-                on_copied.clone(),
-                body_el,
-            );
 
             if large {
-                boxed
+                out_el
             } else {
                 header_right = Some(action_controls.into_any_element());
-                boxed
+                out_el
             }
         }
         PreviewContent::Presentation {
@@ -2273,9 +2465,20 @@ pub fn render_preview_body(
                 .count();
             let p_open = entry.path.clone();
             let p_extract = entry.path.clone();
+            let p_list_base = entry.path.clone();
             let on_open_arch = extra_hooks.and_then(|h| h.on_open_archive.clone());
             let on_extract_arch = extra_hooks.and_then(|h| h.on_extract_archive.clone());
             let on_sel_img = extra_hooks.and_then(|h| h.on_select_archive_img.clone());
+            let on_load_img = extra_hooks.and_then(|h| h.on_load_archive_img.clone());
+            let on_open_dir = extra_hooks.and_then(|h| h.on_open_archive_dir.clone());
+            let thumb_map: HashMap<&str, (usize, Arc<RenderImage>)> = images
+                .iter()
+                .enumerate()
+                .map(|(idx, im)| (im.full_path.as_str(), (idx, im.image.clone())))
+                .collect();
+            let active_img_path = images
+                .get(state.archive_img_idx.min(images.len().saturating_sub(1)))
+                .map(|im| im.full_path.as_str());
 
             let summary = if total_uncomp > 0 {
                 format!(
@@ -2435,15 +2638,73 @@ pub fn render_preview_body(
                 .flex()
                 .flex_col()
                 .gap(scaled_px(3.0))
-                .children(entries.iter().take(240).map(|ae| {
-                    let icon = if ae.is_dir {
-                        "📁"
-                    } else if is_previewable_archive_image(&ae.full_path) {
-                        "🖼"
+                .children(entries.iter().take(600).enumerate().map(|(ri, ae)| {
+                    let is_img_row = !ae.is_dir && is_previewable_archive_image(&ae.full_path);
+                    let decoded_entry = thumb_map.get(ae.full_path.as_str()).cloned();
+                    let is_active_img = active_img_path == Some(ae.full_path.as_str());
+                    let icon_el = if let Some((_, ref thumb_ri)) = decoded_entry {
+                        div()
+                            .w(scaled_px(18.0))
+                            .h(scaled_px(18.0))
+                            .flex_shrink_0()
+                            .rounded(scaled_px(3.0))
+                            .overflow_hidden()
+                            .bg(pal.surface)
+                            .child(
+                                img(gpui::ImageSource::Render(thumb_ri.clone()))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .into_any_element()
                     } else {
-                        "📄"
+                        let (ui_ic, ic_col) = if ae.is_dir {
+                            (lumen_ui::UiIcon::Folder, pal.category_color(FileCategory::Folder))
+                        } else if is_img_row {
+                            (lumen_ui::UiIcon::Pictures, pal.category_color(FileCategory::Image))
+                        } else {
+                            (lumen_ui::UiIcon::Documents, pal.text_subtle)
+                        };
+                        div()
+                            .w(scaled_px(18.0))
+                            .h(scaled_px(18.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lumen_ui::ui_icon(ui_ic, 13.0, ic_col))
+                            .into_any_element()
                     };
+
+                    let can_click_row = is_img_row || ae.is_dir;
+                    let row_path = ae.full_path.clone();
+                    let row_size = ae.size;
+                    let arch_p = p_list_base.clone();
+                    let cb_sel = on_sel_img.clone();
+                    let cb_load = on_load_img.clone();
+                    let cb_dir = on_open_dir.clone();
+                    let decoded_idx = decoded_entry.map(|(i, _)| i);
+
                     div()
+                        .id(("arch-list-row", ri))
+                        .px(scaled_px(6.0))
+                        .py(scaled_px(3.0))
+                        .rounded(scaled_px(5.0))
+                        .bg(if is_active_img { pal.selection } else { pal.input_bg })
+                        .when(can_click_row, |d| {
+                            d.cursor_pointer().hover(|s| s.bg(pal.wash)).on_click(move |_, w, cx| {
+                                if is_img_row {
+                                    if let Some(idx) = decoded_idx {
+                                        if let Some(ref cb) = cb_sel {
+                                            cb(idx, w, cx);
+                                        }
+                                    } else if let Some(ref cb) = cb_load {
+                                        cb(&arch_p, &row_path, row_size, w, cx);
+                                    }
+                                } else if let Some(ref cb) = cb_dir {
+                                    cb(&arch_p, &row_path, w, cx);
+                                }
+                            })
+                        })
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2455,18 +2716,14 @@ pub fn render_preview_body(
                                 .flex_1()
                                 .flex()
                                 .items_center()
-                                .gap(scaled_px(5.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(scaled_px(11.0))
-                                        .child(icon),
-                                )
+                                .gap(scaled_px(6.0))
+                                .child(icon_el)
                                 .child(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_color(pal.text)
+                                        .font_weight(if is_active_img { FW_SEMIBOLD } else { FW_MEDIUM })
+                                        .text_color(if is_active_img { pal.accent } else { pal.text })
                                         .child(ae.full_path.clone()),
                                 ),
                         )
@@ -2556,12 +2813,6 @@ pub fn render_preview_body(
                                 .text_color(pal.text_muted)
                                 .child(format!("{folders} 个子文件夹 · {files} 个文件")),
                         )
-                        .child(
-                            div()
-                                .text_size(scaled_px(11.0))
-                                .text_color(pal.text_subtle)
-                                .child(format_exact_bytes(*bytes)),
-                        )
                 })
                 .when(!large, |d| {
                     d.child(
@@ -2621,10 +2872,29 @@ pub fn render_preview_body(
                 .flex()
                 .flex_col()
                 .gap(scaled_px(8.0))
-                .when_some(image.clone(), |d, ri| {
+                .child(if let Some(ri) = image.clone() {
                     let box_h = if large { scaled_px(280.0) } else { scaled_px(160.0) };
                     let pad = if large { scaled_px(20.0) } else { scaled_px(14.0) };
-                    d.child(preview_image_box(ri, Some(box_h), pad, None, None))
+                    preview_image_box(ri, Some(box_h), pad, None, None)
+                } else {
+                    div()
+                        .w_full()
+                        .h(scaled_px(if large { 200.0 } else { 120.0 }))
+                        .rounded(scaled_px(8.0))
+                        .bg(pal.input_bg)
+                        .border_1()
+                        .border_color(pal.line)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(lumen_ui::entry_type_icon(
+                            &entry.name,
+                            &entry.ext,
+                            entry.category,
+                            if large { 68.0 } else { 48.0 },
+                            pal,
+                        ))
+                        .into_any_element()
                 })
                 .when(!is_shortcut && !note.trim().is_empty(), |d| {
                     d.child(
@@ -2691,13 +2961,13 @@ pub fn render_preview_body(
                         .flex()
                         .items_center()
                         .gap(scaled_px(7.0))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(scaled_px(17.0))
-                                .text_color(pal.category_color(entry.category))
-                                .child(pal.category_glyph(entry.category)),
-                        )
+                        .child(lumen_ui::entry_type_icon(
+                            &entry.name,
+                            &entry.ext,
+                            entry.category,
+                            18.0,
+                            pal,
+                        ))
                         .child(
                             div()
                                 .min_w_0()

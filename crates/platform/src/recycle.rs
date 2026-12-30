@@ -256,8 +256,8 @@ pub fn shell_delete_items(paths: &[PathBuf], to_recycle_bin: bool) -> anyhow::Re
     if paths.is_empty() {
         return Ok(());
     }
-    ensure_com();
-    unsafe {
+    let list = paths.to_vec();
+    crate::shell::call_sta(move || unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         let flags = if to_recycle_bin {
             FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
@@ -265,14 +265,18 @@ pub fn shell_delete_items(paths: &[PathBuf], to_recycle_bin: bool) -> anyhow::Re
             FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
         };
         op.SetOperationFlags(flags)?;
-        for p in paths {
+        for p in &list {
             let w = wide(p);
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None)?;
             op.DeleteItem(&item, None)?;
         }
         op.PerformOperations()?;
-    }
-    Ok(())
+        let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false);
+        if aborted {
+            anyhow::bail!("系统文件操作被中止");
+        }
+        Ok(())
+    })?
 }
 
 /// Lists items stored in the Windows Recycle Bin by reading `$I*` metadata files directly across local fixed NTFS drives.
